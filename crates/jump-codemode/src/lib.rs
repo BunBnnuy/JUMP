@@ -19,8 +19,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use jump_core::{
-    ClickOpts, Controller, DragOpts, LaunchOpts, MoveOpts, PressOpts, ScreenMark, ScreenshotOpts,
-    TypeOpts, UiaFilter, WaitChangeOpts, WindowInfo, WindowSelector, overlay,
+    ClickOpts, Controller, DragOpts, InputOwnership, LaunchOpts, MoveOpts, PressOpts, ScreenMark,
+    ScreenshotOpts, TypeOpts, UiaFilter, WaitChangeOpts, WindowInfo, WindowSelector, overlay,
 };
 
 pub const HELP_TEXT: &str = include_str!("help.md");
@@ -127,10 +127,12 @@ struct HostState {
     screenshots: u32,
     screenshots_ms: f64,
     max_images: usize,
+    /// Explicit keyDown/keyUp inputs successfully held by this execute.
+    inputs: InputOwnership,
 }
 
 impl HostState {
-    fn new(max_images: usize) -> Self {
+    fn new(max_images: usize, inputs: InputOwnership) -> Self {
         Self {
             images: Vec::new(),
             logs: Vec::new(),
@@ -141,6 +143,7 @@ impl HostState {
             screenshots: 0,
             screenshots_ms: 0.0,
             max_images,
+            inputs,
         }
     }
 }
@@ -187,7 +190,19 @@ pub fn run_script(controller: Arc<Controller>, code: String, opts: RunOptions) -
         timeout_ms,
     };
 
-    let state = Rc::new(RefCell::new(HostState::new(opts.max_images)));
+    let inputs = InputOwnership::new();
+    struct InputCleanupGuard(InputOwnership);
+    impl Drop for InputCleanupGuard {
+        fn drop(&mut self) {
+            self.0.release_all();
+        }
+    }
+    // Safety net: release owned inputs even on early returns or unwinding.
+    let _input_cleanup_guard = InputCleanupGuard(inputs.clone());
+    let state = Rc::new(RefCell::new(HostState::new(
+        opts.max_images,
+        inputs.clone(),
+    )));
     let rt = match Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
@@ -227,6 +242,8 @@ pub fn run_script(controller: Arc<Controller>, code: String, opts: RunOptions) -
 
     let run_result: Result<String, String> =
         ctx.with(|ctx| run_in_context(ctx, &controller, &code, &state, &tctx));
+    // Best-effort cleanup on success, script error, or timeout.
+    inputs.release_all();
 
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let timed_out_flag = timed_out.load(Ordering::Relaxed);
@@ -634,6 +651,11 @@ fn preview_text(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Overlay label for typing text, counting characters without exposing payload.
+fn type_overlay_label(text: &str) -> String {
+    format!("Type {} chars", text.chars().count())
+}
+
 fn uia_hwnd(state: &Rc<RefCell<HostState>>) -> jump_core::Result<i64> {
     state.borrow().uia_window.ok_or_else(|| {
         jump_core::JumError::invalid("no UIA window available: call jump.uia.tree() first")
@@ -1011,7 +1033,7 @@ fn dispatch(
                 .get("key")
                 .and_then(Value::as_str)
                 .ok_or_else(|| jump_core::JumError::invalid("keyDown: missing 'key'"))?;
-            controller.key_down(key)?;
+            state.borrow().inputs.key_down(key)?;
             overlay::record_action(format!("Hold {key}"));
             Ok(json!({ "key": key }))
         }
@@ -1020,7 +1042,7 @@ fn dispatch(
                 .get("key")
                 .and_then(Value::as_str)
                 .ok_or_else(|| jump_core::JumError::invalid("keyUp: missing 'key'"))?;
-            controller.key_up(key)?;
+            state.borrow().inputs.key_up(key)?;
             overlay::record_action(format!("Release {key}"));
             Ok(json!({ "key": key }))
         }
@@ -1029,7 +1051,7 @@ fn dispatch(
             let opts_val = args.get("opts").cloned().unwrap_or(Value::Null);
             let opts: TypeOpts = parse_args(&opts_val, "type options")?;
             controller.type_text(text, &opts)?;
-            overlay::record_action(format!("Type \"{}\"", preview_text(text, 36)));
+            overlay::record_action(type_overlay_label(text));
             Ok(json!({ "chars": text.chars().count() }))
         }
         "windows" => {
@@ -1225,8 +1247,8 @@ fn dispatch(
                     jump_core::uia::set_value(hwnd, id, value)?
                 {
                     overlay::record_action(format!(
-                        "UIA type \"{}\" into \"{}\"",
-                        preview_text(value, 24),
+                        "UIA type {} chars into \"{}\"",
+                        value.chars().count(),
                         preview_text(&name, 24)
                     ));
                     return Ok(json!({ "name": name, "value": value, "via": "valuePattern" }));
@@ -1239,8 +1261,8 @@ fn dispatch(
             controller.press("backspace", &PressOpts::default())?;
             controller.type_text(value, &TypeOpts::default())?;
             overlay::record_action(format!(
-                "UIA type \"{}\" into \"{}\"",
-                preview_text(value, 24),
+                "UIA type {} chars into \"{}\"",
+                value.chars().count(),
                 preview_text(&info.name, 24)
             ));
             Ok(json!({ "name": info.name, "value": value, "via": "keys", "x": c.x, "y": c.y }))
@@ -1439,5 +1461,13 @@ return {{out: out, count: l.length, desc: l[0] && l[0].description, hasHeader: s
         let r = run("try { await jump.flows.read('../secret'); return 'bad'; } catch (e) { return 'rejected'; }", 5000);
         assert!(r.ok, "error: {:?}", r.error);
         assert_eq!(r.result_text, "rejected");
+    }
+
+    #[test]
+    fn type_overlay_label_redacts_payload() {
+        let secret = "do not put this in an overlay";
+        let label = type_overlay_label(secret);
+        assert_eq!(label, "Type 29 chars");
+        assert!(!label.contains(secret));
     }
 }

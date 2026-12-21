@@ -117,7 +117,8 @@ await jump.press("ctrl+shift+t")             // taps a combo; modifiers: ctrl, s
 await jump.press("enter"); await jump.press("alt+f4"); await jump.press("win+r")
 await jump.press("ctrl+plus"); await jump.press("ctrl+minus")   // zoom in/out
 await jump.press("ctrl+a", { holdMs: 15, gapMs: 8 })
-await jump.keyDown("shift"); await jump.keyUp("shift")           // hold keys (e.g. shift+click, games)
+// JUMP attempts to release outstanding keys when the script exits, including on error or timeout.
+await jump.keyDown("shift"); await jump.keyUp("shift")           // Hold keys within one execute call.
 await jump.type("Hello, world\nSecond line", { method: "auto", restoreClipboard: false })
 // method: "auto" (default: writes the clipboard and sends Ctrl+V) | "paste" | "unicode"
 //   - auto/paste: fast and exact (accents, emoji, long text). Overwrites the clipboard unless restoreClipboard:true.

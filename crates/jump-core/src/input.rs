@@ -1,4 +1,5 @@
 use std::mem::size_of;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -104,22 +105,148 @@ fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> I
 // Keyboard
 // ---------------------------------------------------------------------------
 
+fn send_key_event(def: KeyDef, up: bool) -> Result<()> {
+    send_inputs(&[key_input(def, up)])
+}
+
+/// Per-execute ownership of explicit held keys. Only keys whose keyDown actually
+/// succeeded are recorded, so cleanup never releases unrelated user inputs.
+#[derive(Debug, Clone, Default)]
+pub struct InputOwnership {
+    held_keys: Arc<Mutex<Vec<KeyDef>>>,
+}
+
+impl InputOwnership {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Holds `key` and records it only after the keyDown event was injected successfully.
+    pub fn key_down(&self, key: &str) -> Result<()> {
+        let def = resolve_single_key(key)?;
+        let mut held = self.held_keys.lock().unwrap_or_else(|e| e.into_inner());
+        send_key_event(def, false)?;
+        if !held.contains(&def) {
+            held.push(def);
+        }
+        Ok(())
+    }
+
+    /// Releases `key`; removes it from this execute's ownership only on success.
+    pub fn key_up(&self, key: &str) -> Result<()> {
+        let def = resolve_single_key(key)?;
+        let mut held = self.held_keys.lock().unwrap_or_else(|e| e.into_inner());
+        send_key_event(def, true)?;
+        held.retain(|k| *k != def);
+        Ok(())
+    }
+
+    /// Best-effort release of every key still owned by this execute, in reverse press order.
+    pub fn release_all(&self) {
+        let held: Vec<KeyDef> = {
+            let mut guard = self.held_keys.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain(..).collect()
+        };
+        for def in held.into_iter().rev() {
+            let _ = send_key_event(def, true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn ownership_starts_empty_and_empty_cleanup_is_safe() {
+        let ownership = InputOwnership::new();
+        assert!(ownership.held_keys.lock().unwrap().is_empty());
+
+        // No key is injected here: an empty cleanup has nothing to release.
+        ownership.release_all();
+        assert!(ownership.held_keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cloned_handles_share_only_their_own_bookkeeping() {
+        let ownership = InputOwnership::new();
+        let clone = ownership.clone();
+        let ctrl = resolve_single_key("ctrl").expect("ctrl is a valid key");
+
+        // Model a successful keyDown without calling SendInput. The production
+        // path records the key only after injection succeeds.
+        ownership.held_keys.lock().unwrap().push(ctrl);
+        assert_eq!(clone.held_keys.lock().unwrap().as_slice(), &[ctrl]);
+
+        clone.held_keys.lock().unwrap().clear();
+        assert!(ownership.held_keys.lock().unwrap().is_empty());
+
+        let independent = InputOwnership::new();
+        assert!(independent.held_keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_key_requests_never_claim_ownership() {
+        let ownership = InputOwnership::new();
+        assert!(ownership.key_down("__not_a_real_key__").is_err());
+        assert!(ownership.key_up("__not_a_real_key__").is_err());
+        assert!(ownership.held_keys.lock().unwrap().is_empty());
+    }
+}
+
+/// Sends modifier key-downs one by one, recording only each successful press.
+fn press_modifiers_tracked(mods: &[KeyDef], pressed: &mut Vec<KeyDef>) -> Result<()> {
+    for &m in mods {
+        send_key_event(m, false)?;
+        pressed.push(m);
+    }
+    Ok(())
+}
+
+/// Best-effort release of tracked modifiers in reverse order; failed releases stay recorded.
+fn release_modifiers_tracked(pressed: &mut Vec<KeyDef>) -> Result<()> {
+    let mut first_err: Option<JumError> = None;
+    let mut i = pressed.len();
+    while i > 0 {
+        i -= 1;
+        if let Err(e) = send_key_event(pressed[i], true) {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        } else {
+            pressed.remove(i);
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 /// Presses a complete combination (modifiers down → main down/up → modifiers up).
 pub fn press_combo_raw(combo: &Combo, hold_ms: u64, gap_ms: u64) -> Result<()> {
     let mods = &combo.modifiers;
-    if !mods.is_empty() {
-        let downs: Vec<INPUT> = mods.iter().map(|m| key_input(*m, false)).collect();
-        send_inputs(&downs)?;
-        sleep_ms(gap_ms);
+    let mut pressed_mods: Vec<KeyDef> = Vec::new();
+    let mut main_down = false;
+    let result = (|| -> Result<()> {
+        press_modifiers_tracked(mods, &mut pressed_mods)?;
+        if !pressed_mods.is_empty() {
+            sleep_ms(gap_ms);
+        }
+        send_key_event(combo.main, false)?;
+        main_down = true;
+        sleep_ms(hold_ms);
+        send_key_event(combo.main, true)?;
+        main_down = false;
+        release_modifiers_tracked(&mut pressed_mods)
+    })();
+    if result.is_err() {
+        if main_down {
+            let _ = send_key_event(combo.main, true);
+        }
+        let _ = release_modifiers_tracked(&mut pressed_mods);
     }
-    send_inputs(&[key_input(combo.main, false)])?;
-    sleep_ms(hold_ms);
-    send_inputs(&[key_input(combo.main, true)])?;
-    if !mods.is_empty() {
-        let ups: Vec<INPUT> = mods.iter().rev().map(|m| key_input(*m, true)).collect();
-        send_inputs(&ups)?;
-    }
-    Ok(())
+    result
 }
 
 pub fn press(combo: &str, opts: &PressOpts) -> Result<()> {
@@ -131,12 +258,12 @@ pub fn press(combo: &str, opts: &PressOpts) -> Result<()> {
 
 pub fn key_down(key: &str) -> Result<()> {
     let def = resolve_single_key(key)?;
-    send_inputs(&[key_input(def, false)])
+    send_key_event(def, false)
 }
 
 pub fn key_up(key: &str) -> Result<()> {
     let def = resolve_single_key(key)?;
-    send_inputs(&[key_input(def, true)])
+    send_key_event(def, true)
 }
 
 fn resolve_modifiers(mods: &Option<Vec<String>>) -> Result<Vec<KeyDef>> {
@@ -155,16 +282,6 @@ fn resolve_modifiers(mods: &Option<Vec<String>>) -> Result<Vec<KeyDef>> {
         }
     }
     Ok(out)
-}
-
-fn modifiers_down(mods: &[KeyDef]) -> Result<()> {
-    let downs: Vec<INPUT> = mods.iter().map(|m| key_input(*m, false)).collect();
-    send_inputs(&downs)
-}
-
-fn modifiers_up(mods: &[KeyDef]) -> Result<()> {
-    let ups: Vec<INPUT> = mods.iter().rev().map(|m| key_input(*m, true)).collect();
-    send_inputs(&ups)
 }
 
 fn send_unicode_events(events: &[INPUT], delay_ms: u64, char_breaks: &[usize]) -> Result<()> {
@@ -373,30 +490,30 @@ pub fn click(x: i32, y: i32, opts: &ClickOpts) -> Result<()> {
 
     set_cursor(x, y)?;
     sleep_ms(8);
-    if !mods.is_empty() {
-        modifiers_down(&mods)?;
-        sleep_ms(6);
-    }
-    let mut result = Ok(());
-    for i in 0..count {
-        if let Err(e) = send_button(btn, true) {
-            result = Err(e);
-            break;
+    let mut pressed_mods: Vec<KeyDef> = Vec::new();
+    let mut button_down = false;
+    let result = (|| -> Result<()> {
+        press_modifiers_tracked(&mods, &mut pressed_mods)?;
+        if !pressed_mods.is_empty() {
+            sleep_ms(6);
         }
-        sleep_ms(hold);
-        if let Err(e) = send_button(btn, false) {
-            result = Err(e);
-            break;
+        for i in 0..count {
+            send_button(btn, true)?;
+            button_down = true;
+            sleep_ms(hold);
+            send_button(btn, false)?;
+            button_down = false;
+            if i + 1 < count {
+                sleep_ms(gap);
+            }
         }
-        if i + 1 < count {
-            sleep_ms(gap);
+        release_modifiers_tracked(&mut pressed_mods)
+    })();
+    if result.is_err() {
+        if button_down {
+            let _ = send_button(btn, false);
         }
-    }
-    if !mods.is_empty() {
-        let up_res = modifiers_up(&mods);
-        if result.is_ok() {
-            result = up_res;
-        }
+        let _ = release_modifiers_tracked(&mut pressed_mods);
     }
     result
 }
@@ -412,12 +529,15 @@ pub fn drag(from: (i32, i32), to: (i32, i32), opts: &DragOpts) -> Result<()> {
     set_cursor(from.0, from.1)?;
     crate::overlay::show_cursor(from.0, from.1, true);
     sleep_ms(8);
-    if !mods.is_empty() {
-        modifiers_down(&mods)?;
-        sleep_ms(6);
-    }
+    let mut pressed_mods: Vec<KeyDef> = Vec::new();
+    let mut button_down = false;
     let result = (|| -> Result<()> {
+        press_modifiers_tracked(&mods, &mut pressed_mods)?;
+        if !pressed_mods.is_empty() {
+            sleep_ms(6);
+        }
         send_button(btn, true)?;
+        button_down = true;
         sleep_ms(hold);
         for i in 1..=steps {
             let t = i as f64 / steps as f64;
@@ -428,13 +548,15 @@ pub fn drag(from: (i32, i32), to: (i32, i32), opts: &DragOpts) -> Result<()> {
             sleep_ms(step_ms);
         }
         sleep_ms(hold);
-        send_button(btn, false)
+        send_button(btn, false)?;
+        button_down = false;
+        release_modifiers_tracked(&mut pressed_mods)
     })();
-    if !mods.is_empty() {
-        let up_res = modifiers_up(&mods);
-        if result.is_ok() {
-            return up_res;
+    if result.is_err() {
+        if button_down {
+            let _ = send_button(btn, false);
         }
+        let _ = release_modifiers_tracked(&mut pressed_mods);
     }
     result
 }

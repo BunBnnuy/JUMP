@@ -19,4 +19,5 @@ pub mod windowing;
 
 pub use controller::{Controller, ScreenMark};
 pub use error::{JumError, Result};
+pub use input::InputOwnership;
 pub use types::*;

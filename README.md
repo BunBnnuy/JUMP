@@ -56,7 +56,9 @@ CodeMode lets the agent combine multiple `jump.*` calls in JavaScript. Each exec
 | Input | Use the keyboard, mouse, and clipboard, including drag and scroll gestures. |
 | Screen capture | Capture monitors, windows, or regions using DXGI with a GDI fallback and return images to the MCP client. |
 | Automation | Combine conditions and waits, save parameterized JavaScript workflows, and run them again. |
-| On-screen feedback | Show the agent’s activity and recent actions in an overlay. |
+| On-screen feedback | Show the agent’s activity and recent actions in an overlay. Typing and UI Automation value changes show character counts instead of the entered text. |
+
+Keep each `keyDown` and its matching `keyUp` in the same `execute` call. When a script exits, JUMP attempts to release any keys it still holds. A blocked Windows call can delay cleanup, and a process crash can prevent it.
 
 > [!WARNING]
 > JUMP controls a real desktop. QuickJS isolates the JavaScript runtime, but the current server API lets agents launch programs, type, and read information from your session. Use a trusted client and start with a standard user account in a test environment. Your MCP client may forward screenshots to its AI provider.
