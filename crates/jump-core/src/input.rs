@@ -20,10 +20,28 @@ use crate::keymap::{
 };
 use crate::types::{ClickOpts, DragOpts, MoveOpts, PressOpts, TypeOpts};
 
-fn sleep_ms(ms: u64) {
-    if ms > 0 {
-        thread::sleep(Duration::from_millis(ms));
+/// Sleeps in short slices so cancellation is observed promptly during native input waits.
+fn sleep_cooperative(ms: u64) -> Result<()> {
+    let mut remaining = ms;
+    while remaining > 0 {
+        if crate::control::cancelled() {
+            return Err(JumError::msg("input operation cancelled"));
+        }
+        let slice = remaining.min(20);
+        thread::sleep(Duration::from_millis(slice));
+        remaining -= slice;
     }
+    if crate::control::cancelled() {
+        return Err(JumError::msg("input operation cancelled"));
+    }
+    Ok(())
+}
+
+fn check_cancelled() -> Result<()> {
+    if crate::control::cancelled() {
+        return Err(JumError::msg("input operation cancelled"));
+    }
+    Ok(())
 }
 
 fn send_inputs(inputs: &[INPUT]) -> Result<()> {
@@ -225,17 +243,19 @@ fn release_modifiers_tracked(pressed: &mut Vec<KeyDef>) -> Result<()> {
 
 /// Presses a complete combination (modifiers down → main down/up → modifiers up).
 pub fn press_combo_raw(combo: &Combo, hold_ms: u64, gap_ms: u64) -> Result<()> {
+    check_cancelled()?;
     let mods = &combo.modifiers;
     let mut pressed_mods: Vec<KeyDef> = Vec::new();
     let mut main_down = false;
     let result = (|| -> Result<()> {
         press_modifiers_tracked(mods, &mut pressed_mods)?;
         if !pressed_mods.is_empty() {
-            sleep_ms(gap_ms);
+            sleep_cooperative(gap_ms)?;
         }
+        check_cancelled()?;
         send_key_event(combo.main, false)?;
         main_down = true;
-        sleep_ms(hold_ms);
+        sleep_cooperative(hold_ms)?;
         send_key_event(combo.main, true)?;
         main_down = false;
         release_modifiers_tracked(&mut pressed_mods)
@@ -285,16 +305,19 @@ fn resolve_modifiers(mods: &Option<Vec<String>>) -> Result<Vec<KeyDef>> {
 }
 
 fn send_unicode_events(events: &[INPUT], delay_ms: u64, char_breaks: &[usize]) -> Result<()> {
+    check_cancelled()?;
     if delay_ms == 0 {
         for chunk in events.chunks(256) {
+            check_cancelled()?;
             send_inputs(chunk)?;
         }
     } else {
         let mut start = 0usize;
         for &end in char_breaks {
+            check_cancelled()?;
             if end > start {
                 send_inputs(&events[start..end])?;
-                sleep_ms(delay_ms);
+                sleep_cooperative(delay_ms)?;
             }
             start = end;
         }
@@ -307,6 +330,7 @@ fn send_unicode_events(events: &[INPUT], delay_ms: u64, char_breaks: &[usize]) -
 
 /// Types text using Unicode events (layout-independent), with real Enter/Tab.
 pub fn type_unicode(text: &str, delay_ms: u64) -> Result<()> {
+    check_cancelled()?;
     let mut events: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
     let mut breaks: Vec<usize> = Vec::new();
     let mut prev_cr = false;
@@ -344,29 +368,48 @@ pub fn type_unicode(text: &str, delay_ms: u64) -> Result<()> {
     send_unicode_events(&events, delay_ms, &breaks)
 }
 
-/// Types text by pasting from the clipboard (fast and reliable for long texts).
-pub fn type_paste(text: &str, restore_clipboard: bool) -> Result<()> {
-    let previous = if restore_clipboard {
-        clipboard::read_text().ok()
-    } else {
-        None
-    };
-    // Win32 controls expect CRLF when pasting multiline text (Notepad normalizes, WinForms does not).
-    let normalized = text
-        .replace("\r\n", "\n")
+/// Win32 controls expect CRLF when pasting multiline text (Notepad normalizes, WinForms does not).
+fn normalize_paste_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
         .replace('\r', "\n")
-        .replace('\n', "\r\n");
-    clipboard::write_text(&normalized)?;
-    sleep_ms(30);
-    let combo = parse_combo("ctrl+v")?;
-    press_combo_raw(&combo, 15, 8)?;
-    sleep_ms(140);
-    if restore_clipboard {
-        if let Some(old) = previous {
-            let _ = clipboard::write_text(&old);
-        }
+        .replace('\n', "\r\n")
+}
+
+fn paste_fallback_unicode(text: &str) -> Result<()> {
+    if crate::control::cancelled() {
+        return Err(JumError::msg("input operation cancelled"));
     }
-    Ok(())
+    type_unicode(text, 12)
+}
+
+/// Types text by pasting from the clipboard (fast and reliable for long texts).
+/// When `restore_clipboard` is true, all compatible clipboard formats are snapshotted and
+/// restored only if no other app changed the clipboard in the meantime; if a safe snapshot
+/// is not possible, typing falls back to Unicode packets instead of overwriting data.
+pub fn type_paste(text: &str, restore_clipboard: bool) -> Result<()> {
+    let normalized = normalize_paste_text(text);
+    if restore_clipboard {
+        let backup = match clipboard::begin_paste_text(&normalized) {
+            Ok(backup) => backup,
+            Err(_) => return paste_fallback_unicode(text),
+        };
+        let result = (|| -> Result<()> {
+            sleep_cooperative(30)?;
+            let combo = parse_combo("ctrl+v")?;
+            press_combo_raw(&combo, 15, 8)?;
+            sleep_cooperative(140)?;
+            Ok(())
+        })();
+        let _ = clipboard::restore_backup(&backup);
+        result
+    } else {
+        clipboard::write_text(&normalized)?;
+        sleep_cooperative(30)?;
+        let combo = parse_combo("ctrl+v")?;
+        press_combo_raw(&combo, 15, 8)?;
+        sleep_cooperative(140)?;
+        Ok(())
+    }
 }
 
 pub fn type_text(text: &str, opts: &TypeOpts) -> Result<()> {
@@ -379,7 +422,7 @@ pub fn type_text(text: &str, opts: &TypeOpts) -> Result<()> {
         .unwrap_or("auto")
         .trim()
         .to_lowercase();
-    let restore = opts.restore_clipboard.unwrap_or(false);
+    let restore = opts.restore_clipboard.unwrap_or(true);
     match method.as_str() {
         // Character-by-character typing with Unicode packets. 12 ms default: slower than
         // bursts but reliable in WinUI/TSF apps (Notepad loses characters below ~8 ms).
@@ -463,6 +506,7 @@ fn send_button(btn: Button, down: bool) -> Result<()> {
 
 /// Moves the cursor in physical screen coordinates.
 pub fn move_mouse(x: i32, y: i32, opts: &MoveOpts) -> Result<()> {
+    check_cancelled()?;
     let duration = opts.duration_ms.unwrap_or(0).min(10_000);
     if duration == 0 {
         return set_cursor(x, y);
@@ -471,17 +515,19 @@ pub fn move_mouse(x: i32, y: i32, opts: &MoveOpts) -> Result<()> {
     let steps = ((duration / 10).max(2)) as i32;
     let step_ms = (duration / steps as u64).max(1);
     for i in 1..=steps {
+        check_cancelled()?;
         let t = i as f64 / steps as f64;
         let nx = sx + ((x - sx) as f64 * t).round() as i32;
         let ny = sy + ((y - sy) as f64 * t).round() as i32;
         set_cursor(nx, ny)?;
-        sleep_ms(step_ms);
+        sleep_cooperative(step_ms)?;
     }
     set_cursor(x, y)
 }
 
 /// Clicks at physical screen coordinates (supports button, double/triple click, and modifiers).
 pub fn click(x: i32, y: i32, opts: &ClickOpts) -> Result<()> {
+    check_cancelled()?;
     let btn = Button::parse(opts.button.as_deref())?;
     let count = opts.count.unwrap_or(1).clamp(1, 5);
     let hold = opts.hold_ms.unwrap_or(10).min(5_000);
@@ -489,22 +535,23 @@ pub fn click(x: i32, y: i32, opts: &ClickOpts) -> Result<()> {
     let mods = resolve_modifiers(&opts.modifiers)?;
 
     set_cursor(x, y)?;
-    sleep_ms(8);
+    sleep_cooperative(8)?;
     let mut pressed_mods: Vec<KeyDef> = Vec::new();
     let mut button_down = false;
     let result = (|| -> Result<()> {
         press_modifiers_tracked(&mods, &mut pressed_mods)?;
         if !pressed_mods.is_empty() {
-            sleep_ms(6);
+            sleep_cooperative(6)?;
         }
         for i in 0..count {
+            check_cancelled()?;
             send_button(btn, true)?;
             button_down = true;
-            sleep_ms(hold);
+            sleep_cooperative(hold)?;
             send_button(btn, false)?;
             button_down = false;
             if i + 1 < count {
-                sleep_ms(gap);
+                sleep_cooperative(gap)?;
             }
         }
         release_modifiers_tracked(&mut pressed_mods)
@@ -520,6 +567,7 @@ pub fn click(x: i32, y: i32, opts: &ClickOpts) -> Result<()> {
 
 /// Drags from `from` to `to` (physical coordinates) with intermediate steps.
 pub fn drag(from: (i32, i32), to: (i32, i32), opts: &DragOpts) -> Result<()> {
+    check_cancelled()?;
     let btn = Button::parse(opts.button.as_deref())?;
     let steps = opts.steps.unwrap_or(12).clamp(1, 200) as i32;
     let step_ms = opts.step_ms.unwrap_or(8).min(1_000);
@@ -528,26 +576,27 @@ pub fn drag(from: (i32, i32), to: (i32, i32), opts: &DragOpts) -> Result<()> {
 
     set_cursor(from.0, from.1)?;
     crate::overlay::show_cursor(from.0, from.1, true);
-    sleep_ms(8);
+    sleep_cooperative(8)?;
     let mut pressed_mods: Vec<KeyDef> = Vec::new();
     let mut button_down = false;
     let result = (|| -> Result<()> {
         press_modifiers_tracked(&mods, &mut pressed_mods)?;
         if !pressed_mods.is_empty() {
-            sleep_ms(6);
+            sleep_cooperative(6)?;
         }
         send_button(btn, true)?;
         button_down = true;
-        sleep_ms(hold);
+        sleep_cooperative(hold)?;
         for i in 1..=steps {
+            check_cancelled()?;
             let t = i as f64 / steps as f64;
             let nx = from.0 + ((to.0 - from.0) as f64 * t).round() as i32;
             let ny = from.1 + ((to.1 - from.1) as f64 * t).round() as i32;
             set_cursor(nx, ny)?;
             crate::overlay::show_cursor(nx, ny, false);
-            sleep_ms(step_ms);
+            sleep_cooperative(step_ms)?;
         }
-        sleep_ms(hold);
+        sleep_cooperative(hold)?;
         send_button(btn, false)?;
         button_down = false;
         release_modifiers_tracked(&mut pressed_mods)
@@ -563,9 +612,10 @@ pub fn drag(from: (i32, i32), to: (i32, i32), opts: &DragOpts) -> Result<()> {
 
 /// Mouse wheel: `dy` > 0 up, `dx` > 0 right. Unit = notch (WHEEL_DELTA).
 pub fn scroll(x: Option<i32>, y: Option<i32>, dy: i32, dx: i32) -> Result<()> {
+    check_cancelled()?;
     if let (Some(x), Some(y)) = (x, y) {
         set_cursor(x, y)?;
-        sleep_ms(8);
+        sleep_cooperative(8)?;
     }
     let mut events = Vec::new();
     if dy != 0 {
@@ -581,5 +631,20 @@ pub fn scroll(x: Option<i32>, y: Option<i32>, dy: i32, dx: i32) -> Result<()> {
 
 /// Relative movement (useful for games or controls that expect raw movement).
 pub fn move_relative(dx: i32, dy: i32) -> Result<()> {
+    check_cancelled()?;
     send_inputs(&[mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE)])
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn paste_normalization_matches_win32_crlf_expectations() {
+        assert_eq!(normalize_paste_text("a\nb"), "a\r\nb");
+        assert_eq!(normalize_paste_text("a\r\nb"), "a\r\nb");
+        assert_eq!(normalize_paste_text("a\rb"), "a\r\nb");
+        assert_eq!(normalize_paste_text("a\r\n\nb"), "a\r\n\r\nb");
+        assert_eq!(normalize_paste_text("plain"), "plain");
+    }
 }

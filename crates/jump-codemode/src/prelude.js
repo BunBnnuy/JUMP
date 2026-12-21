@@ -6,7 +6,12 @@
 
   function call(method, args) {
     const res = JSON.parse(raw(method, JSON.stringify(args === undefined ? null : args)));
-    if (!res.ok) throw new Error(res.error || 'host call failed');
+    if (!res.ok) {
+      const err = new Error(res.error || 'host call failed');
+      err.code = res.code || 'host_error';
+      err.structured = { code: err.code, message: err.message, operation: method };
+      throw err;
+    }
     return res.value;
   }
   function opt(o) { return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {}; }
@@ -559,7 +564,8 @@
           throw new Error('uia.fill: no editable field found for label "' + String(label) + '"' + (res.window ? ' in window "' + res.window.title + '"' : '') + '. Use jump.uia.tree({includeText:true}) to inspect labels and fields.');
         }
         const sv = await call('uia.setValue', { id: res.field.id, value: str(value), pattern: !!o.pattern });
-        return { label: res.label, field: res.field, value: str(value), via: sv.via, window: res.window };
+        // Protected fields return an empty value from uia.setValue; never echo the input back.
+        return { label: res.label, field: res.field, value: sv.value, via: sv.via, window: res.window };
       },
       click: async function (id) { return call('uia.click', { id: Number(id) }); },
       invoke: async function (id, opts) {

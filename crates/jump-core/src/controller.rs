@@ -11,6 +11,7 @@ use crate::error::{JumError, Result};
 use crate::input;
 use crate::state;
 use crate::types::*;
+use crate::uia;
 use crate::util::round2;
 use crate::windowing;
 
@@ -34,6 +35,9 @@ impl Controller {
     }
 
     pub fn screenshot(&self, opts: &ScreenshotOpts) -> Result<Shot> {
+        if crate::control::cancelled() {
+            return Err(JumError::msg("screenshot cancelled"));
+        }
         let t0 = Instant::now();
         let monitors = display::list_monitors()?;
         let (region, monitor, window) = if let Some(selector) = &opts.window {
@@ -196,6 +200,14 @@ impl Controller {
         clipboard::write_text(text)
     }
 
+    /// Releases per-batch native caches: cached DXGI frames and the UIA snapshot cache.
+    /// Integration should call this once after each execute/batch finishes, including on
+    /// error or timeout. It never captures the desktop.
+    pub fn finish_batch(&self) {
+        capture::release_cached_frames();
+        uia::clear_cache();
+    }
+
     // --- Waits ---
     fn resolve_watch_region(opts: &WaitChangeOpts) -> Result<Rect> {
         let monitors = display::list_monitors()?;
@@ -211,7 +223,11 @@ impl Controller {
     /// Saves a screen sample (128x72 grid) to compare later changes against
     /// `wait_for_change_since`. Useful for capturing the baseline before an action.
     pub fn mark(&self, opts: &WaitChangeOpts) -> Result<ScreenMark> {
+        if crate::control::cancelled() {
+            return Err(JumError::msg("mark cancelled"));
+        }
         let region = Self::resolve_watch_region(opts)?;
+        capture::validate_region(region)?;
         let grid = sample_grid(region)?;
         Ok(ScreenMark { region, grid })
     }
@@ -233,7 +249,7 @@ impl Controller {
 
         let start = Instant::now();
         loop {
-            if stop.map(|f| f()).unwrap_or(false) {
+            if crate::control::cancelled() || stop.map(|f| f()).unwrap_or(false) {
                 return Err(JumError::msg("interrupted while waiting for screen change"));
             }
             let cur = sample_grid(region)?;
@@ -254,7 +270,14 @@ impl Controller {
                 });
             }
             let sleep_for = Duration::from_millis(interval_ms).min(timeout.saturating_sub(elapsed));
-            thread::sleep(sleep_for);
+            let sleep_until = Instant::now() + sleep_for;
+            while Instant::now() < sleep_until {
+                if crate::control::cancelled() || stop.map(|f| f()).unwrap_or(false) {
+                    return Err(JumError::msg("interrupted while waiting for screen change"));
+                }
+                let remaining = sleep_until.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
         }
     }
 
@@ -299,8 +322,12 @@ fn sample_grid(region: Rect) -> Result<Vec<[u8; 3]>> {
     let (frame, _) = capture::capture_frame(region, false)?;
     let fw = frame.width as usize;
     let fh = frame.height as usize;
-    if fw == 0 || fh == 0 {
-        return Err(JumError::msg("empty capture region while sampling screen"));
+    let expected = fw
+        .checked_mul(fh)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| JumError::msg("screen sample frame size overflow"))?;
+    if fw == 0 || fh == 0 || frame.bgra.len() != expected {
+        return Err(JumError::msg("empty or malformed capture frame while sampling screen"));
     }
     let mut out = Vec::with_capacity(GRID_W * GRID_H);
     for gy in 0..GRID_H {
@@ -332,4 +359,26 @@ fn sample_grid(region: Rect) -> Result<Vec<[u8; 3]>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_ratio_handles_empty_and_threshold_matches() {
+        let base = vec![[10u8, 10, 10]; 10];
+        let mut cur = base.clone();
+        assert_eq!(changed_ratio(&base, &cur, 16), 0.0);
+        cur[0] = [100, 10, 10];
+        let ratio = changed_ratio(&base, &cur, 16);
+        assert!((ratio - 0.1).abs() < 1e-9);
+        assert_eq!(changed_ratio(&[], &[], 16), 0.0);
+    }
+
+    #[test]
+    fn finish_batch_is_safe_without_prior_desktop_activity() {
+        let controller = Controller;
+        controller.finish_batch();
+    }
 }

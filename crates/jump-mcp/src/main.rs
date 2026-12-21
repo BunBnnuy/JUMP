@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use base64::Engine as _;
@@ -10,16 +10,30 @@ use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabiliti
 use rmcp::service::{MaybeSendFuture, NotificationContext, RequestContext};
 use rmcp::{RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 
 use jump_agent::{AgentConfig, list_models, run_task};
-use jump_codemode::{HELP_TEXT, RunOptions, run_script};
+use jump_codemode::{
+    HELP_TEXT, MAX_SCRIPT_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, RunOptions, run_script,
+};
 use jump_core::{Controller, overlay};
 
-const EXECUTE_DESCRIPTION: &str = "Execute JavaScript in the JUMP CodeMode sandbox (QuickJS) with the global `jump` API to control a real Windows desktop: batch a whole flow (launch, wait, inspect, fill, click, verify) in one call, then return a concise string/JSON. Top-level `await` works. Prefer `jump.uia.tree({window, role?, name?, interactiveOnly?})` + `jump.uia.click/setValue/fill/clickText/find` to locate and act on fields/buttons without screenshots, and `jump.screenshot({window, region?})` to capture only the window/area you need. Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`; `jump.launch(app, {waitForWindow})` combines launch+wait. Saved reusable flows live in `jump.flows.list/run/save`. Attached screenshots are returned as images in order. Coordinates for jump.click/move/drag/scroll are pixels of the last attached screenshot; pass {screen:true} for physical screen pixels. Call `help` for the complete API reference. Limits: 30 s timeout by default, 8 attached screenshots per call.";
+/// Maximum number of in-flight `execute` calls accepted by this MCP server.
+/// This only bounds pending tasks; CodeMode `run_script` owns execution serialization.
+const MAX_IN_FLIGHT_EXECUTES: usize = 8;
+/// Total bound for the reported client label shown on the overlay (matches overlay's 28-char cap).
+const MAX_OVERLAY_SOURCE_CHARS: usize = 28;
+/// Prefix that marks the label as client-reported, not verified or authoritative.
+const REPORTED_CLIENT_PREFIX: &str = "Reported: ";
+/// Client label characters allowed after the reporting prefix.
+const MAX_REPORTED_CLIENT_CHARS: usize =
+    MAX_OVERLAY_SOURCE_CHARS - REPORTED_CLIENT_PREFIX.len();
 
-const HELP_DESCRIPTION: &str = "Return the full JUMP CodeMode API reference for the global `jump` object: capture, mouse, keyboard, windows, apps, state, clipboard, UIA filters/helpers, conditional waits, saved flows, options and examples.";
+const EXECUTE_DESCRIPTION: &str = "Execute JavaScript in the JUMP CodeMode sandbox (QuickJS) with the global `jump` API to control a real Windows desktop: batch a whole flow (launch, wait, inspect, fill, click, verify) in one call, then return a concise string/JSON. Top-level `await` works. Prefer `jump.uia.tree({window, role?, name?, interactiveOnly?})` + `jump.uia.click/setValue/fill/clickText/find` to locate and act on fields/buttons without screenshots, and `jump.screenshot({window, region?})` to capture only the window/area you need. Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`; `jump.launch(app, {waitForWindow})` combines launch+wait. Saved reusable flows live in `jump.flows.list/run/save`. Attached screenshots are returned as images in order. Coordinates for jump.click/move/drag/scroll are pixels of the last attached screenshot; pass {screen:true} for physical screen pixels. Call `help` for the complete API reference and the active server policy. Limits: script up to 64 KiB, timeout 30 s by default (100..600000 ms), 8 attached screenshots per call. Permissions come only from the trusted process environment (JUMP_PROFILE=observe|supervised|autonomous, optional JUMP_ALLOWED_OPS); request metadata and clientInfo never grant permissions.";
 
-const SERVER_INSTRUCTIONS: &str = "JUMP (Just Use My PC) provides CodeMode computer use for Windows. Call `execute` with JavaScript that uses the global `jump` API to perform actions and capture screenshots; call `help` for the full API reference. Batch a complete flow per `execute` call. Prefer text over pixels: use `jump.uia.tree({window, role?, name?, interactiveOnly?})` / `jump.uia.find` + `jump.uia.click/setValue/fill/clickText` to locate and act on inputs/buttons without screenshots, and capture only the window or sub-region you need with `jump.screenshot({window, region?})`. Coordinates default to the pixel space of the last attached screenshot (use {screen:true} for physical pixels). Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`, `jump.observe`; `jump.launch(app, {waitForWindow})` combines launch+wait. Keep output concise, attach only screenshots you must see, and reuse saved recipes with `jump.flows`. The desktop UI may be in Spanish.";
+const HELP_DESCRIPTION: &str = "Return the full JUMP CodeMode API reference for the global `jump` object (capture, mouse, keyboard, windows, apps, state, clipboard, UIA filters/helpers, conditional waits, saved flows, options and examples) plus the active MCP server policy, operation tiers and request limits.";
+
+const SERVER_INSTRUCTIONS: &str = "JUMP (Just Use My PC) provides CodeMode computer use for Windows. Call `execute` with JavaScript that uses the global `jump` API to perform actions and capture screenshots; call `help` for the full API reference and active policy. Batch a complete flow per `execute` call. Prefer text over pixels: use `jump.uia.tree({window, role?, name?, interactiveOnly?})` / `jump.uia.find` + `jump.uia.click/setValue/fill/clickText` to locate and act on inputs/buttons without screenshots, and capture only the window or sub-region you need with `jump.screenshot({window, region?})`. Coordinates default to the pixel space of the last attached screenshot (use {screen:true} for physical pixels). Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`, `jump.observe`; `jump.launch(app, {waitForWindow})` combines launch+wait. Keep output concise, attach only screenshots you must see, and reuse saved recipes with `jump.flows`. The desktop UI may be in Spanish. Permissions are controlled only by the trusted launcher environment (JUMP_PROFILE defaults to observe; JUMP_ALLOWED_OPS optionally narrows or grants operations as documented by `help`). MCP client metadata, clientInfo and tool arguments cannot change the profile, hide on-screen safety controls or grant permissions. Scripts are limited to 64 KiB and timeouts to 100..600000 ms.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -86,49 +100,400 @@ enum Cmd {
 }
 
 #[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExecuteReq {
     /// JavaScript code to run. Use the global `jump` API, `await` freely, and end with `return <concise result>`.
     code: String,
-    /// Optional timeout in milliseconds (default 30000, max 600000).
+    /// Optional timeout in milliseconds (default 30000, allowed range 100..600000).
     #[serde(default, alias = "timeout_ms")]
     timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct HelpReq {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Observe,
+    Supervised,
+    Autonomous,
+}
+
+impl Profile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Supervised => "supervised",
+            Self::Autonomous => "autonomous",
+        }
+    }
+}
+
+/// Operation names classified by the CodeMode policy (kept in sync with
+/// `jump_codemode::policy` for help/status display; enforcement lives in CodeMode).
+const OBSERVE_OPS: &[&str] = &[
+    "help",
+    "log",
+    "screenshot",
+    "windows",
+    "state",
+    "monitors",
+    "apps",
+    "wait",
+    "waitForWindow",
+    "mark",
+    "waitForChange",
+    "uia.tree",
+    "uia.query",
+    "uia.fill",
+    "flows.list",
+    "flows.read",
+];
+const INTERACTIVE_OPS: &[&str] = &[
+    "click",
+    "move",
+    "drag",
+    "scroll",
+    "press",
+    "keyDown",
+    "keyUp",
+    "type",
+    "focus",
+    "uia.click",
+    "uia.invoke",
+    "uia.setValue",
+];
+const HIGH_RISK_OPS: &[&str] = &[
+    "launch",
+    "clipboard.read",
+    "clipboard.write",
+    "flows.save",
+    "flows.remove",
+];
+
+fn is_known_op(op: &str) -> bool {
+    OBSERVE_OPS.contains(&op) || INTERACTIVE_OPS.contains(&op) || HIGH_RISK_OPS.contains(&op)
+}
+
+fn bounded_debug(raw: &str, max_chars: usize) -> String {
+    let mut out: String = raw
+        .chars()
+        .take(max_chars)
+        .flat_map(char::escape_default)
+        .collect();
+    if raw.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Display-only snapshot of the trusted launcher policy. Enforcement is done by
+/// CodeMode `run_script` from the same process environment; this is only used
+/// for MCP instructions/help and diagnostics and never consults client metadata.
+#[derive(Debug, Clone)]
+struct PolicySummary {
+    profile: Profile,
+    allowed_ops: Option<Vec<String>>,
+    config_error: Option<String>,
+}
+
+impl PolicySummary {
+    fn from_env() -> Self {
+        let profile_raw = match read_policy_env("JUMP_PROFILE") {
+            Ok(value) => value,
+            Err(err) => return Self::invalid(err),
+        };
+        let allowed_raw = match read_policy_env("JUMP_ALLOWED_OPS") {
+            Ok(value) => value,
+            Err(err) => return Self::invalid(err),
+        };
+        Self::from_parts(profile_raw.as_deref(), allowed_raw.as_deref())
+    }
+
+    fn invalid(err: String) -> Self {
+        Self {
+            profile: Profile::Observe,
+            allowed_ops: None,
+            config_error: Some(err),
+        }
+    }
+
+    fn from_parts(profile_raw: Option<&str>, allowed_raw: Option<&str>) -> Self {
+        let profile = parse_profile(profile_raw);
+        let allowed = parse_allowed_ops(allowed_raw);
+        match (profile, allowed) {
+            (Ok(profile), Ok(allowed_ops)) => Self {
+                profile,
+                allowed_ops,
+                config_error: None,
+            },
+            (profile, allowed) => {
+                let mut errors = Vec::new();
+                let profile = match profile {
+                    Ok(value) => value,
+                    Err(err) => {
+                        errors.push(err);
+                        Profile::Observe
+                    }
+                };
+                let allowed_ops = match allowed {
+                    Ok(value) => value,
+                    Err(err) => {
+                        errors.push(err);
+                        None
+                    }
+                };
+                Self {
+                    profile,
+                    allowed_ops,
+                    config_error: Some(errors.join("; ")),
+                }
+            }
+        }
+    }
+
+    fn config_error(&self) -> Option<&str> {
+        self.config_error.as_deref()
+    }
+
+    fn allowed_display(&self) -> String {
+        match &self.allowed_ops {
+            None => "(not set)".to_string(),
+            Some(ops) if ops.is_empty() => "(not set)".to_string(),
+            Some(ops) => ops.join(", "),
+        }
+    }
+
+    fn summary_line(&self) -> String {
+        let mut line = format!(
+            "profile={} allowed_ops={}",
+            self.profile.name(),
+            self.allowed_display()
+        );
+        if let Some(err) = self.config_error() {
+            line.push_str(&format!(" configuration=FAIL_CLOSED ({err})"));
+        }
+        line
+    }
+
+    fn help_section(&self) -> String {
+        let config = match self.config_error() {
+            None => "valid".to_string(),
+            Some(err) => format!("INVALID (all operations fail closed): {err}"),
+        };
+        format!(
+            "## MCP server policy and request limits\n\n\
+             The active policy is read only from the trusted process environment when the JUMP server starts. \
+             MCP client metadata (`clientInfo`, `_meta`, tool arguments, window titles or screen content) is never \
+             used to select, elevate or weaken permissions, and clients cannot hide the on-screen safety controls.\n\n\
+             - Effective `JUMP_PROFILE`: `{}`\n\
+             - Effective `JUMP_ALLOWED_OPS`: {}\n\
+             - Configuration: {}\n\n\
+             Profiles (enforced by CodeMode `run_script` before native dispatch):\n\
+             - `observe` (default): only inspection/read operations: {}.\n\
+             - `supervised`: observe operations plus interactive operations ({}). High-impact operations ({}) require an explicit trusted-launcher grant via `JUMP_ALLOWED_OPS`.\n\
+             - `autonomous`: all operations unless `JUMP_ALLOWED_OPS` restricts them.\n\n\
+             `JUMP_ALLOWED_OPS` is an optional comma/whitespace-separated list of exact operation names. \
+             In `observe` it can only narrow the observe set (never grant actions); in `supervised` it becomes \
+             the allowlist and grant channel (only listed operations are allowed); in `autonomous` only listed \
+             operations are allowed. Empty means not set. Unknown entries or an invalid profile fail closed. \
+             Every `flows.*` operation is also denied while JUMP runs elevated or elevation cannot be verified.\n\n\
+             Request limits: script up to {} bytes (checked before queueing/dispatch); `timeoutMs` between {} and {} \
+             (default {}); at most {} `execute` requests in flight at once (excess requests are rejected, not queued \
+             here). CodeMode `run_script` owns execution queueing, checkpoints and per-batch cleanup; held inputs are \
+             released when a script ends, is paused, or times out. A per-request cancellation (`notifications/cancelled`) \
+             or stdio disconnect prevents a not-yet-started request from running, but does not use the global emergency \
+             stop or cancel other jobs. A script already inside `run_script` is not cancelled mid-run by the MCP server \
+             and may continue until completion or its timeout because CodeMode exposes no per-job mid-run cancellation \
+             handle; a native call already in progress may also take time to return, and process termination cannot run \
+             cleanup.\n",
+            self.profile.name(),
+            self.allowed_display(),
+            config,
+            OBSERVE_OPS.join(", "),
+            INTERACTIVE_OPS.join(", "),
+            HIGH_RISK_OPS.join(", "),
+            MAX_SCRIPT_BYTES,
+            MIN_TIMEOUT_MS,
+            MAX_TIMEOUT_MS,
+            jump_codemode::DEFAULT_TIMEOUT_MS,
+            MAX_IN_FLIGHT_EXECUTES,
+        )
+    }
+}
+
+fn read_policy_env(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{name} is not valid Unicode; refusing to guess a policy"))
+        }
+    }
+}
+
+fn parse_profile(raw: Option<&str>) -> Result<Profile, String> {
+    let value = raw.map(str::trim).filter(|s| !s.is_empty());
+    match value {
+        None => Ok(Profile::Observe),
+        Some(v) if v.eq_ignore_ascii_case("observe") => Ok(Profile::Observe),
+        Some(v) if v.eq_ignore_ascii_case("supervised") => Ok(Profile::Supervised),
+        Some(v) if v.eq_ignore_ascii_case("autonomous") => Ok(Profile::Autonomous),
+        Some(other) => Err(format!(
+            "invalid JUMP_PROFILE value {:?}: expected observe, supervised, or autonomous",
+            bounded_debug(other, 40)
+        )),
+    }
+}
+
+fn parse_allowed_ops(raw: Option<&str>) -> Result<Option<Vec<String>>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut set = std::collections::BTreeSet::new();
+    for token in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if !is_known_op(token) {
+            return Err(format!(
+                "invalid JUMP_ALLOWED_OPS entry {:?}: unknown operation",
+                bounded_debug(token, 40)
+            ));
+        }
+        set.insert(token.to_string());
+    }
+    if set.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(set.into_iter().collect()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValidatedExecute {
+    timeout_ms: u64,
+}
+
+fn validate_execute_request(req: &ExecuteReq) -> Result<ValidatedExecute, String> {
+    if req.code.len() > MAX_SCRIPT_BYTES {
+        return Err(format!(
+            "script too large: {} bytes (limit {} bytes)",
+            req.code.len(),
+            MAX_SCRIPT_BYTES
+        ));
+    }
+    let timeout_ms = match req.timeout_ms {
+        Some(ms) if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&ms) => {
+            return Err(format!(
+                "timeoutMs must be between {MIN_TIMEOUT_MS} and {MAX_TIMEOUT_MS} ms (got {ms})"
+            ));
+        }
+        Some(ms) => ms,
+        None => jump_codemode::DEFAULT_TIMEOUT_MS,
+    };
+    Ok(ValidatedExecute { timeout_ms })
+}
 
 #[derive(Clone)]
 struct JumpServer {
     controller: Arc<Controller>,
+    policy: PolicySummary,
+    executes: Arc<Semaphore>,
+}
+
+/// Uses the CodeMode policy parser itself to detect a failed-closed configuration
+/// before any script is launched. Returns the plain error (without the stable prefix).
+fn codemode_policy_config_error() -> Option<String> {
+    const PREFIX: &str = "JUMP policy configuration error:";
+    let policy = jump_codemode::policy::Policy::from_env();
+    match policy.check("help", &serde_json::Value::Null) {
+        Err(err) => err
+            .strip_prefix(PREFIX)
+            .map(|rest| rest.trim().to_string()),
+        Ok(()) => None,
+    }
 }
 
 impl JumpServer {
     fn new() -> anyhow::Result<Self> {
         let controller = Controller::new()?;
+        let mut policy = PolicySummary::from_env();
+        // Prefer the authoritative CodeMode parser's configuration error so the
+        // server fails closed identically before spawning any script work.
+        if let Some(err) = codemode_policy_config_error() {
+            policy.config_error = Some(err);
+        }
+        if let Some(err) = policy.config_error() {
+            eprintln!("[jump] MCP policy configuration error (all operations fail closed): {err}");
+        }
         Ok(Self {
             controller: Arc::new(controller),
+            policy,
+            executes: Arc::new(Semaphore::new(MAX_IN_FLIGHT_EXECUTES)),
         })
     }
 }
 
+fn tool_error(message: String) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(message)])
+}
+
 #[tool_router]
 impl JumpServer {
-    #[tool(name = "execute", description = EXECUTE_DESCRIPTION)]
+    #[tool(
+        name = "execute",
+        description = EXECUTE_DESCRIPTION,
+        annotations(
+            title = "Execute JUMP script",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn execute(
         &self,
         context: RequestContext<RoleServer>,
         Parameters(req): Parameters<ExecuteReq>,
     ) -> CallToolResult {
+        // Reject oversized/invalid requests before touching overlay state or
+        // acquiring a pending slot. CodeMode enforces the policy on dispatch.
+        let validated = match validate_execute_request(&req) {
+            Ok(validated) => validated,
+            Err(message) => return tool_error(format!("ERROR: {message}")),
+        };
+        if let Some(err) = self.policy.config_error() {
+            return tool_error(format!(
+                "ERROR: JUMP policy configuration error: {err} (all operations fail closed; fix JUMP_PROFILE / JUMP_ALLOWED_OPS in the trusted launcher environment)"
+            ));
+        }
+        let Ok(_permit) = self.executes.clone().try_acquire_owned() else {
+            return tool_error(format!(
+                "ERROR: server busy: at most {MAX_IN_FLIGHT_EXECUTES} execute requests may be in flight; retry after a running batch finishes"
+            ));
+        };
         // Refreshes the overlay label with the MCP client name on every call
         // (works with any protocol version, even if notifications/initialized does not arrive).
         apply_source_from_client_info(context.client_info());
-        let opts = RunOptions::with_timeout_ms(req.timeout_ms);
+        let opts = RunOptions::with_timeout_ms(Some(validated.timeout_ms));
         let controller = self.controller.clone();
-        let joined =
-            tokio::task::spawn_blocking(move || run_script(controller, req.code, opts)).await;
+        // Per-request cancellation token (cancelled by notifications/cancelled or
+        // transport disconnect). Checked before starting run_script; CodeMode does
+        // not expose per-job mid-run cancellation, so this never uses the global
+        // emergency stop (which would cancel unrelated queued/running batches).
+        let request_ct = context.ct.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            if request_ct.is_cancelled() {
+                return None;
+            }
+            Some(run_script(controller, req.code, opts))
+        })
+        .await;
         match joined {
-            Ok(run) => {
+            Ok(Some(run)) => {
                 let mut content: Vec<ContentBlock> = Vec::with_capacity(1 + run.images.len());
                 content.push(ContentBlock::text(run.text.clone()));
                 for img in &run.images {
@@ -142,28 +507,45 @@ impl JumpServer {
                 result.structured_content = Some(run.to_structured());
                 result
             }
-            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
-                "ERROR: internal execution failure: {e}"
-            ))]),
+            Ok(None) => tool_error(
+                "ERROR: request cancelled before execution started; no script was run".to_string(),
+            ),
+            Err(e) => tool_error(format!("ERROR: internal execution failure: {e}")),
         }
     }
 
-    #[tool(name = "help", description = HELP_DESCRIPTION)]
+    #[tool(
+        name = "help",
+        description = HELP_DESCRIPTION,
+        annotations(
+            title = "JUMP API help",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn help(&self, Parameters(_req): Parameters<HelpReq>) -> CallToolResult {
-        CallToolResult::success(vec![ContentBlock::text(HELP_TEXT.to_string())])
+        let text = format!("{}\n\n{}", HELP_TEXT, self.policy.help_section());
+        CallToolResult::success(vec![ContentBlock::text(text)])
     }
 }
 
 #[tool_handler]
 impl ServerHandler for JumpServer {
     fn get_info(&self) -> ServerConfig {
+        let instructions = format!(
+            "{}\nActive trusted policy: {}.",
+            SERVER_INSTRUCTIONS,
+            self.policy.summary_line()
+        );
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
                 Implementation::new("jump", env!("CARGO_PKG_VERSION"))
                     .with_title("JUMP — Just Use My PC")
                     .with_description("CodeMode computer-use MCP server for Windows"),
             )
-            .with_instructions(SERVER_INSTRUCTIONS)
+            .with_instructions(instructions)
     }
 
     fn on_initialized(
@@ -194,7 +576,109 @@ fn initial_source(default: &str) -> String {
     env_source_override().unwrap_or_else(|| default.to_string())
 }
 
-/// Updates the overlay label with the MCP client's `clientInfo` (e.g. "OpenCode").
+/// Tokens that `overlay::friendly_source_name` would remap to a brand label.
+/// Inserting a space inside each match keeps a spoofed name from replacing the
+/// "Reported:" marker in cores that apply that mapping to untrusted text.
+const OVERLAY_MAPPED_TOKENS: &[&str] = &[
+    "opencode",
+    "claude",
+    "codex",
+    "cursor",
+    "antigravity",
+    "t3code",
+    "t3 code",
+    "jump",
+];
+
+static LAST_REPORTED_CLIENT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Converts an untrusted MCP client name/title into a safe printable ASCII label.
+/// Control/invisible characters become spaces (collapsed), non-ASCII characters
+/// become `?`, and scanning is bounded to avoid work on huge metadata.
+fn sanitize_reported_client_label(raw: &str) -> Option<String> {
+    let mut clean = String::new();
+    let mut pending_space = false;
+    let mut scanned = 0usize;
+    for ch in raw.chars() {
+        if scanned >= 128 {
+            break;
+        }
+        scanned += 1;
+        let mapped = if ch.is_ascii_graphic() {
+            Some(ch)
+        } else if ch.is_whitespace() || ch.is_control() {
+            None
+        } else {
+            Some('?')
+        };
+        match mapped {
+            Some(c) => {
+                if pending_space && !clean.is_empty() {
+                    clean.push(' ');
+                }
+                pending_space = false;
+                clean.push(c);
+            }
+            None => {
+                pending_space = !clean.is_empty();
+            }
+        }
+    }
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+fn neutralize_overlay_mapping_tokens(clean: &str) -> String {
+    let mut out = clean.to_string();
+    for token in OVERLAY_MAPPED_TOKENS {
+        let mut search_from = 0usize;
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel) = lower.get(search_from..).and_then(|s| s.find(token)) else {
+                break;
+            };
+            let insert_at = search_from + rel + 1;
+            if insert_at >= out.len() {
+                break;
+            }
+            out.insert(insert_at, ' ');
+            search_from = insert_at + 1;
+        }
+    }
+    out
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Builds a clearly marked, sanitized and bounded overlay source label from
+/// untrusted client metadata. This is display-only and never an authority.
+fn reported_client_source(raw: &str) -> Option<String> {
+    let clean = sanitize_reported_client_label(raw)?;
+    let neutralized = neutralize_overlay_mapping_tokens(&clean);
+    let bounded = truncate_with_ellipsis(neutralized.trim(), MAX_REPORTED_CLIENT_CHARS);
+    if bounded.is_empty() {
+        None
+    } else {
+        Some(format!("{REPORTED_CLIENT_PREFIX}{bounded}"))
+    }
+}
+
+/// Updates the overlay label with the MCP client's reported `clientInfo`.
+/// The label is marked as reported, sanitized, and bounded; it never changes
+/// policy, permissions or overlay/control visibility.
 fn apply_source_from_client_info(client: Option<Implementation>) {
     if env_source_override().is_some() {
         return;
@@ -207,12 +691,25 @@ fn apply_source_from_client_info(client: Option<Implementation>) {
     } else {
         ci.title.unwrap_or_default()
     };
-    let raw = raw.trim();
-    if raw.is_empty() {
+    let Some(label) = reported_client_source(&raw) else {
+        return;
+    };
+    let changed = {
+        let mut last = LAST_REPORTED_CLIENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.as_deref() == Some(label.as_str()) {
+            false
+        } else {
+            *last = Some(label.clone());
+            true
+        }
+    };
+    if !changed {
         return;
     }
-    eprintln!("[jump] MCP client info: name={raw:?}");
-    overlay::set_source(raw);
+    eprintln!("[jump] MCP client reported label (unverified): {label:?}");
+    overlay::set_source(&label);
 }
 
 #[tokio::main]
@@ -258,8 +755,10 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn cmd_mcp() -> anyhow::Result<()> {
-    // On-screen indicator overlay (blue border + label + cyan cursor + last 3 actions).
-    // Disabled with JUMP_OVERLAY=0. The label updates when clientInfo is received in initialize.
+    // Decorative activity overlay (blue border + label + cyan cursor + last 3 actions).
+    // JUMP_OVERLAY=0 only hides this decorative layer; native safety controls are
+    // owned by jump-core and stay visible. Client metadata only updates a marked,
+    // sanitized, bounded label and never changes policy or visibility.
     overlay::enable(&initial_source("JUMP"));
     // Prewarms the Start Menu index in the background (disk/memory cache) so that
     // the first jump.launch() does not pay for the COM/PowerShell scan.
@@ -879,5 +1378,144 @@ fn truncate_str(s: &str, max: usize) -> String {
         let mut out: String = s.chars().take(max).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(code: &str, timeout_ms: Option<u64>) -> ExecuteReq {
+        ExecuteReq {
+            code: code.to_string(),
+            timeout_ms,
+        }
+    }
+
+    #[test]
+    fn execute_validation_rejects_oversized_script_early() {
+        let oversized = "a".repeat(MAX_SCRIPT_BYTES + 1);
+        let err = validate_execute_request(&req(&oversized, Some(MIN_TIMEOUT_MS)))
+            .expect_err("oversized script must be rejected");
+        assert!(err.contains("script too large"), "err: {err}");
+        assert!(err.contains(&MAX_SCRIPT_BYTES.to_string()));
+    }
+
+    #[test]
+    fn execute_validation_bounds_timeout_and_accepts_limits() {
+        let default = validate_execute_request(&req("return 1;", None)).expect("default");
+        assert_eq!(default.timeout_ms, jump_codemode::DEFAULT_TIMEOUT_MS);
+
+        let at_script_limit = "a".repeat(MAX_SCRIPT_BYTES);
+        assert!(validate_execute_request(&req(&at_script_limit, Some(MIN_TIMEOUT_MS))).is_ok());
+        assert!(validate_execute_request(&req("", Some(MAX_TIMEOUT_MS))).is_ok());
+
+        assert!(validate_execute_request(&req("", Some(MIN_TIMEOUT_MS - 1))).is_err());
+        assert!(validate_execute_request(&req("", Some(MAX_TIMEOUT_MS + 1))).is_err());
+    }
+
+    #[test]
+    fn execute_request_denies_unknown_fields_and_accepts_timeout_alias() {
+        let req: ExecuteReq =
+            serde_json::from_str(r#"{"code":"return 1;","timeoutMs":5000}"#).expect("camelCase");
+        assert_eq!(req.timeout_ms, Some(5000));
+        let alias: ExecuteReq = serde_json::from_str(r#"{"code":"return 1;","timeout_ms":2500}"#)
+            .expect("snake_case alias");
+        assert_eq!(alias.timeout_ms, Some(2500));
+        assert!(serde_json::from_str::<ExecuteReq>(r#"{"code":"x","profile":"autonomous"}"#).is_err());
+        assert!(
+            serde_json::from_str::<ExecuteReq>(r#"{"code":"x","clientInfo":{"name":"trusted"}}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<HelpReq>(r#"{"profile":"autonomous"}"#).is_err());
+    }
+
+    #[test]
+    fn reported_client_label_is_sanitized_bounded_and_marked() {
+        let label = reported_client_source("OpenCode\r\nClaude\u{202E}Jump").expect("label");
+        assert!(label.starts_with(REPORTED_CLIENT_PREFIX));
+        assert!(label.chars().count() <= MAX_OVERLAY_SOURCE_CHARS);
+        assert!(label.chars().all(|c| c == ' ' || c.is_ascii_graphic()));
+        assert!(!label.contains('\n') && !label.contains('\r') && !label.contains('\u{202E}'));
+        let lower = label.to_ascii_lowercase();
+        for token in OVERLAY_MAPPED_TOKENS {
+            assert!(!lower.contains(token), "label {label:?} still contains {token:?}");
+        }
+    }
+
+    #[test]
+    fn reported_client_label_handles_empty_controls_unicode_and_long_input() {
+        assert!(reported_client_source("").is_none());
+        assert!(reported_client_source(" \r\n\t ").is_none());
+
+        let zero_width = reported_client_source("\u{200B}").expect("zero-width becomes printable");
+        assert!(zero_width.chars().all(|c| c == ' ' || c.is_ascii_graphic()));
+
+        let unicode = reported_client_source("José 客户端").expect("unicode label");
+        assert!(unicode.starts_with(REPORTED_CLIENT_PREFIX));
+        assert!(unicode.chars().all(|c| c == ' ' || c.is_ascii_graphic()));
+
+        let long = format!("{}VeryLongClientName", "a".repeat(500));
+        let label = reported_client_source(&long).expect("bounded label");
+        assert!(label.chars().count() <= MAX_OVERLAY_SOURCE_CHARS);
+        assert!(label.ends_with("..."));
+    }
+
+    #[test]
+    fn policy_summary_defaults_to_observe_and_matches_tiers() {
+        let summary = PolicySummary::from_parts(None, None);
+        assert_eq!(summary.profile, Profile::Observe);
+        assert!(summary.config_error().is_none());
+        assert_eq!(summary.allowed_display(), "(not set)");
+        assert!(summary.summary_line().contains("profile=observe"));
+        assert_eq!(
+            OBSERVE_OPS.len() + INTERACTIVE_OPS.len() + HIGH_RISK_OPS.len(),
+            33
+        );
+        for op in OBSERVE_OPS
+            .iter()
+            .chain(INTERACTIVE_OPS)
+            .chain(HIGH_RISK_OPS)
+        {
+            assert!(is_known_op(op), "unclassified op: {op}");
+        }
+        let help = summary.help_section();
+        assert!(help.contains("observe"));
+        assert!(help.contains(&MAX_SCRIPT_BYTES.to_string()));
+        assert!(help.contains("clientInfo"));
+    }
+
+    #[test]
+    fn policy_summary_parses_profiles_and_allowlists() {
+        let supervised = PolicySummary::from_parts(Some("  SUPERVISED "), None);
+        assert_eq!(supervised.profile, Profile::Supervised);
+        assert!(supervised.config_error().is_none());
+
+        let allowed = PolicySummary::from_parts(Some("autonomous"), Some("click, help click"));
+        assert_eq!(
+            allowed.allowed_ops,
+            Some(vec!["click".to_string(), "help".to_string()])
+        );
+        assert!(allowed.config_error().is_none());
+
+        let empty = PolicySummary::from_parts(Some("observe"), Some(" , \t "));
+        assert_eq!(empty.allowed_ops, None);
+        assert!(empty.config_error().is_none());
+    }
+
+    #[test]
+    fn policy_summary_invalid_values_fail_closed() {
+        let bad_profile = PolicySummary::from_parts(Some("admin"), None);
+        assert!(bad_profile.config_error().is_some());
+        assert!(bad_profile.summary_line().contains("FAIL_CLOSED"));
+
+        let bad_op = PolicySummary::from_parts(Some("observe"), Some("click,not_an_op"));
+        assert!(bad_op
+            .config_error()
+            .expect("error")
+            .contains("unknown operation"));
+
+        let both = PolicySummary::from_parts(Some("x"), Some("y"));
+        assert!(both.config_error().expect("error").contains(';'));
     }
 }

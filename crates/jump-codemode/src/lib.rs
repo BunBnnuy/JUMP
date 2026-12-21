@@ -4,12 +4,12 @@
 //! `spawn_blocking`), but the exposed API is `async` so `await jump.click(...)` works
 //! naturally in the code written by models.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -20,12 +20,125 @@ use serde_json::{Value, json};
 
 use jump_core::{
     ClickOpts, Controller, DragOpts, InputOwnership, LaunchOpts, MoveOpts, PressOpts, ScreenMark,
-    ScreenshotOpts, TypeOpts, UiaFilter, WaitChangeOpts, WindowInfo, WindowSelector, overlay,
+    ScreenshotOpts, TypeOpts, UiaFilter, WaitChangeOpts, WindowInfo, WindowSelector, control,
+    overlay,
 };
+
+pub mod policy;
 
 pub const HELP_TEXT: &str = include_str!("help.md");
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// Minimum accepted script timeout in milliseconds (also enforced by the MCP server).
+pub const MIN_TIMEOUT_MS: u64 = 100;
+/// Maximum accepted script timeout in milliseconds (also enforced by the MCP server).
+pub const MAX_TIMEOUT_MS: u64 = 600_000;
 pub const DEFAULT_MAX_IMAGES: usize = 8;
+/// Hard cap on attached images per execution, regardless of caller options.
+pub const MAX_IMAGES: usize = DEFAULT_MAX_IMAGES;
+/// Maximum UTF-8 byte length of a script accepted by `run_script`.
+pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
+/// Maximum size of a saved flow file (single source: policy flow-size bound).
+pub const MAX_FLOW_BYTES: usize = policy::MAX_FLOW_BYTES as usize;
+/// Maximum number of flows returned by `jump.flows.list`.
+pub const MAX_FLOW_LIST_ENTRIES: usize = 64;
+/// Alias for `MAX_FLOW_LIST_ENTRIES`.
+pub const MAX_FLOW_LIST: usize = MAX_FLOW_LIST_ENTRIES;
+/// Maximum directory entries inspected while building the flow list.
+pub const MAX_FLOW_SCAN_ENTRIES: usize = 256;
+/// Maximum length of a flow description returned by `jump.flows.list`.
+pub const MAX_FLOW_DESCRIPTION_CHARS: usize = 200;
+/// Per-image raw byte budget for attached captures.
+pub const MAX_IMAGE_BYTES_PER_IMAGE: usize = 4 * 1024 * 1024;
+/// Total raw byte budget for attached captures in one execution.
+pub const MAX_IMAGE_BYTES_TOTAL: usize = 8 * 1024 * 1024;
+/// Alias for `MAX_IMAGE_BYTES_TOTAL`.
+pub const MAX_IMAGE_BYTES: usize = MAX_IMAGE_BYTES_TOTAL;
+/// Maximum number of captured console log entries.
+pub const MAX_LOG_ENTRIES: usize = 200;
+/// Alias for `MAX_LOG_ENTRIES`.
+pub const MAX_LOG_LINES: usize = MAX_LOG_ENTRIES;
+/// Maximum character length of a single console log entry.
+pub const MAX_LOG_MESSAGE_CHARS: usize = 2000;
+/// Maximum total characters retained for console logs in one execution.
+pub const MAX_LOG_TOTAL_CHARS: usize = 16_000;
+/// Alias for `MAX_LOG_TOTAL_CHARS`.
+pub const MAX_LOG_CHARS: usize = MAX_LOG_TOTAL_CHARS;
+/// Maximum characters of the script result returned to the caller.
+pub const MAX_RESULT_CHARS: usize = 16_000;
+/// Maximum characters of the rendered console block included in `text`.
+pub const MAX_LOGS_OUTPUT_CHARS: usize = 8_000;
+/// Maximum characters of the final human-readable `text` field.
+pub const MAX_OUTPUT_CHARS: usize = 32_000;
+/// Maximum characters of a single error message.
+pub const MAX_ERROR_CHARS: usize = 8_000;
+
+static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn new_run_id() -> String {
+    let seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("run-{}-{}-{}", std::process::id(), nanos, seq)
+}
+
+/// Terminal state of one execution batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    Completed,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Rejected,
+}
+
+impl RunState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunState::Completed => "completed",
+            RunState::Failed => "failed",
+            RunState::TimedOut => "timed_out",
+            RunState::Cancelled => "cancelled",
+            RunState::Rejected => "rejected",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Display for RunState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured execution error with a stable machine-readable code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunError {
+    pub code: String,
+    pub message: String,
+}
+
+impl RunError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+fn state_for_error_code(code: &str) -> RunState {
+    match code {
+        "cancelled" | "cancelled_by_control" | "emergency_stop" => RunState::Cancelled,
+        "timed_out" | "timeout" => RunState::TimedOut,
+        "script_too_large" | "control_unavailable" => RunState::Rejected,
+        _ => RunState::Failed,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -46,7 +159,7 @@ impl RunOptions {
     pub fn with_timeout_ms(timeout_ms: Option<u64>) -> Self {
         let mut o = Self::default();
         if let Some(ms) = timeout_ms {
-            o.timeout_ms = ms.clamp(100, 600_000);
+            o.timeout_ms = ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
         }
         o
     }
@@ -62,6 +175,7 @@ pub struct ImageOut {
 #[derive(Debug, Clone, Default)]
 pub struct RunTimings {
     pub total_ms: f64,
+    pub paused_ms: f64,
     pub screenshots: u32,
     pub screenshots_ms: f64,
     pub host_calls: u32,
@@ -70,6 +184,10 @@ pub struct RunTimings {
 /// Result of running a CodeMode script.
 #[derive(Debug, Clone)]
 pub struct RunOutput {
+    /// Unique identifier for this execution batch.
+    pub id: String,
+    /// Terminal state of the batch.
+    pub state: RunState,
     pub ok: bool,
     /// Main text for the model: result + logs (or ERROR + logs).
     pub text: String,
@@ -77,19 +195,40 @@ pub struct RunOutput {
     pub logs: Vec<String>,
     pub images: Vec<ImageOut>,
     pub error: Option<String>,
+    /// Structured error details (`code` + `message`), when the run did not complete.
+    pub error_info: Option<RunError>,
     pub timings: RunTimings,
 }
 
 impl RunOutput {
+    pub fn run_id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn error_code(&self) -> Option<&str> {
+        self.error_info.as_ref().map(|e| e.code.as_str())
+    }
+
     pub fn to_structured(&self) -> Value {
+        let error = self.error_info.as_ref().map(|e| {
+            json!({
+                "code": e.code,
+                "message": e.message,
+            })
+        });
         json!({
+            "id": self.id,
+            "runId": self.id,
+            "state": self.state.as_str(),
             "ok": self.ok,
             "result": if self.ok { Value::String(self.result_text.clone()) } else { Value::Null },
-            "error": self.error,
+            "error": error,
+            "errorMessage": self.error,
             "logs": self.logs,
             "images": self.images.len(),
             "timings": {
                 "totalMs": (self.timings.total_ms * 100.0).round() / 100.0,
+                "pausedMs": (self.timings.paused_ms * 100.0).round() / 100.0,
                 "screenshots": self.timings.screenshots,
                 "screenshotsMs": (self.timings.screenshots_ms * 100.0).round() / 100.0,
                 "hostCalls": self.timings.host_calls,
@@ -118,7 +257,9 @@ impl CoordSpace {
 
 struct HostState {
     images: Vec<ImageOut>,
+    image_bytes: usize,
     logs: Vec<String>,
+    log_chars: usize,
     coord_space: Option<CoordSpace>,
     marks: Vec<ScreenMark>,
     /// Last window inspected with jump.uia.tree() (for click/invoke/setValue by id).
@@ -127,24 +268,61 @@ struct HostState {
     screenshots: u32,
     screenshots_ms: f64,
     max_images: usize,
+    pause_epoch: u64,
     /// Explicit keyDown/keyUp inputs successfully held by this execute.
     inputs: InputOwnership,
+    /// Last host error (code, message) for structured classification if uncaught by JS.
+    last_error: Option<(String, String)>,
 }
 
 impl HostState {
     fn new(max_images: usize, inputs: InputOwnership) -> Self {
         Self {
             images: Vec::new(),
+            image_bytes: 0,
             logs: Vec::new(),
+            log_chars: 0,
             coord_space: None,
             marks: Vec::new(),
             uia_window: None,
             host_calls: 0,
             screenshots: 0,
             screenshots_ms: 0.0,
-            max_images,
+            max_images: max_images.min(DEFAULT_MAX_IMAGES),
+            pause_epoch: 0,
             inputs,
+            last_error: None,
         }
+    }
+
+    fn remember_error(&mut self, code: &str, message: &str) {
+        self.last_error = Some((code.to_string(), message.to_string()));
+    }
+
+    fn push_log(&mut self, level: &str, message: &str) {
+        if self.logs.len() >= MAX_LOG_ENTRIES {
+            return;
+        }
+        let prefix = match level {
+            "warn" => "WARN: ",
+            "error" => "ERROR: ",
+            _ => "",
+        };
+        let message = truncate(message, MAX_LOG_MESSAGE_CHARS);
+        let entry = format!("{prefix}{message}");
+        let entry_len = entry.chars().count();
+        if self.log_chars + entry_len > MAX_LOG_TOTAL_CHARS {
+            let remaining = MAX_LOG_TOTAL_CHARS.saturating_sub(self.log_chars);
+            if remaining == 0 {
+                return;
+            }
+            let clipped = truncate(&entry, remaining);
+            self.log_chars += clipped.chars().count();
+            self.logs.push(clipped);
+            return;
+        }
+        self.log_chars += entry_len;
+        self.logs.push(entry);
     }
 }
 
@@ -152,128 +330,464 @@ const PRELUDE: &str = include_str!("prelude.js");
 
 const USER_FILENAME: &str = "jump_code.js";
 
-struct TimeoutCtx {
-    stopped: Arc<AtomicBool>,
-    timed_out: Arc<AtomicBool>,
-    deadline: Instant,
-    timeout_ms: u64,
+#[derive(Debug, Clone)]
+struct StopInfo {
+    code: &'static str,
+    message: String,
 }
 
-impl TimeoutCtx {
-    fn timeout_error(&self) -> String {
-        format!("script timed out after {} ms", self.timeout_ms)
+enum GateBackend {
+    Managed(RefCell<Option<control::Batch>>),
+    Isolated,
+}
+
+struct GateInner {
+    started: Instant,
+    timeout_ms: u64,
+    backend: GateBackend,
+    inputs: InputOwnership,
+    stop: RefCell<Option<StopInfo>>,
+    last_pause_seen: Cell<Duration>,
+    pause_epoch: Cell<u64>,
+}
+
+/// Execution gate shared by the JS interrupt handler and every host call.
+/// In managed mode it binds a core control batch; in isolated test mode it
+/// enforces local timeouts/checkpoints without touching global desktop control.
+#[derive(Clone)]
+struct Gate {
+    inner: Rc<GateInner>,
+}
+
+impl Gate {
+    fn new_managed(started: Instant, timeout_ms: u64, batch: control::Batch, inputs: InputOwnership) -> Self {
+        Self {
+            inner: Rc::new(GateInner {
+                started,
+                timeout_ms,
+                backend: GateBackend::Managed(RefCell::new(Some(batch))),
+                inputs,
+                stop: RefCell::new(None),
+                last_pause_seen: Cell::new(Duration::ZERO),
+                pause_epoch: Cell::new(0),
+            }),
+        }
+    }
+
+    fn new_isolated(started: Instant, timeout_ms: u64, inputs: InputOwnership) -> Self {
+        Self {
+            inner: Rc::new(GateInner {
+                started,
+                timeout_ms,
+                backend: GateBackend::Isolated,
+                inputs,
+                stop: RefCell::new(None),
+                last_pause_seen: Cell::new(Duration::ZERO),
+                pause_epoch: Cell::new(0),
+            }),
+        }
+    }
+
+    fn managed(&self) -> bool {
+        matches!(&self.inner.backend, GateBackend::Managed(_))
+    }
+
+    fn paused_duration(&self) -> Duration {
+        match &self.inner.backend {
+            GateBackend::Managed(cell) => cell
+                .borrow()
+                .as_ref()
+                .map(|b| b.paused_duration())
+                .unwrap_or(Duration::ZERO),
+            GateBackend::Isolated => Duration::ZERO,
+        }
+    }
+
+    fn active_elapsed(&self) -> Duration {
+        self.inner
+            .started
+            .elapsed()
+            .saturating_sub(self.paused_duration())
+    }
+
+    fn pause_epoch(&self) -> u64 {
+        self.inner.pause_epoch.get()
+    }
+
+    fn observe_pause(&self) -> bool {
+        let current = self.paused_duration();
+        if current > self.inner.last_pause_seen.get() {
+            self.inner.last_pause_seen.set(current);
+            self.inner.pause_epoch.set(self.inner.pause_epoch.get().saturating_add(1));
+            // Never keep injected keys held across a user pause.
+            self.inner.inputs.release_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn stop_error(&self) -> Option<StopInfo> {
+        self.inner.stop.borrow().clone()
+    }
+
+    fn record_stop(&self, code: &'static str, message: String) -> StopInfo {
+        let mut guard = self.inner.stop.borrow_mut();
+        if let Some(existing) = guard.as_ref() {
+            if code == "cancelled" && existing.code != "cancelled" {
+                let info = StopInfo { code, message };
+                *guard = Some(info.clone());
+                return info;
+            }
+            return existing.clone();
+        }
+        let info = StopInfo { code, message };
+        *guard = Some(info.clone());
+        info
+    }
+
+    fn timed_out_message(&self) -> String {
+        format!("script timed out after {} ms", self.inner.timeout_ms)
+    }
+
+    fn cancel_message(&self) -> String {
+        "script cancelled by control request".to_string()
+    }
+
+    fn external_cancelled(&self) -> bool {
+        match &self.inner.backend {
+            GateBackend::Managed(_) => control::cancelled(),
+            GateBackend::Isolated => false,
+        }
+    }
+
+    /// Cooperative checkpoint: blocks while paused, revalidates on continue,
+    /// releases held inputs after a pause, and enforces cancellation/timeout.
+    fn checkpoint(&self) -> Result<(), StopInfo> {
+        if let Some(existing) = self.stop_error() {
+            return Err(existing);
+        }
+        if let GateBackend::Managed(cell) = &self.inner.backend {
+            let checkpoint_result = {
+                let mut borrow = cell.borrow_mut();
+                match borrow.as_mut() {
+                    Some(batch) => batch.checkpoint(),
+                    None => Err("control batch is no longer active".to_string()),
+                }
+            };
+            if let Err(err) = checkpoint_result {
+                let info = if control::cancelled() {
+                    self.record_stop("cancelled", self.cancel_message())
+                } else if err.to_ascii_lowercase().contains("foreground") {
+                    self.record_stop("foreground_changed", err)
+                } else {
+                    self.record_stop("control_error", err)
+                };
+                return Err(info);
+            }
+        }
+        self.observe_pause();
+        if self.external_cancelled() {
+            return Err(self.record_stop("cancelled", self.cancel_message()));
+        }
+        if self.active_elapsed() >= Duration::from_millis(self.inner.timeout_ms) {
+            return Err(self.record_stop("timed_out", self.timed_out_message()));
+        }
+        Ok(())
+    }
+
+    fn interrupt_check(&self) -> bool {
+        self.checkpoint().is_err()
+    }
+
+    fn poll_stop(&self) -> bool {
+        self.checkpoint().is_err()
+    }
+
+    /// Non-blocking final observation used during cleanup.
+    fn final_stop(&self) -> Option<StopInfo> {
+        self.observe_pause();
+        if self.external_cancelled() {
+            return Some(self.record_stop("cancelled", self.cancel_message()));
+        }
+        if self.active_elapsed() >= Duration::from_millis(self.inner.timeout_ms) {
+            return Some(self.record_stop("timed_out", self.timed_out_message()));
+        }
+        self.stop_error()
+    }
+
+    fn control_status(&self) -> String {
+        match &self.inner.backend {
+            GateBackend::Managed(cell) => {
+                if cell.borrow().is_some() {
+                    control::status()
+                } else {
+                    "finished".to_string()
+                }
+            }
+            GateBackend::Isolated => "isolated".to_string(),
+        }
+    }
+
+    fn finish(&self) {
+        if let GateBackend::Managed(cell) = &self.inner.backend {
+            let _ = cell.borrow_mut().take();
+        }
+    }
+
+    fn record_action(&self, action: String) {
+        if self.managed() {
+            overlay::record_action(action);
+        }
+    }
+
+    fn set_focus_region(&self, region: Option<jump_core::Rect>) {
+        if self.managed() {
+            overlay::set_focus_region(region);
+        }
     }
 }
 
-/// Runs a CodeMode script synchronously on the current thread.
+struct BatchCleanupGuard {
+    controller: Option<Arc<Controller>>,
+    gate: Gate,
+    finished: bool,
+}
+
+impl BatchCleanupGuard {
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.gate.inner.inputs.release_all();
+        if let Some(controller) = &self.controller {
+            controller.finish_batch();
+        }
+        self.gate.finish();
+    }
+}
+
+impl Drop for BatchCleanupGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn sync_pause_state(state: &Rc<RefCell<HostState>>, gate: &Gate) {
+    let epoch = gate.pause_epoch();
+    let mut st = state.borrow_mut();
+    if st.pause_epoch != epoch {
+        st.pause_epoch = epoch;
+        st.inputs.release_all();
+        // Pre-pause captures and coordinate spaces are stale after user takeover.
+        st.images.clear();
+        st.image_bytes = 0;
+        st.coord_space = None;
+        st.marks.clear();
+        st.uia_window = None;
+    }
+}
+
+fn snapshot_state(state: &Rc<RefCell<HostState>>) -> (Vec<String>, Vec<ImageOut>, Option<(String, String)>, u32, f64, u32) {
+    let mut st = state.borrow_mut();
+    let logs = st.logs.clone();
+    let images = st.images.clone();
+    let last_error = st.last_error.clone();
+    let screenshots = st.screenshots;
+    let screenshots_ms = st.screenshots_ms;
+    let host_calls = st.host_calls;
+    // Release retained resources as soon as the result snapshot is taken.
+    st.images.clear();
+    st.image_bytes = 0;
+    st.logs.clear();
+    st.log_chars = 0;
+    st.coord_space = None;
+    st.marks.clear();
+    st.uia_window = None;
+    (logs, images, last_error, screenshots, screenshots_ms, host_calls)
+}
+
+/// Runs a CodeMode script synchronously on the current thread as a managed
+/// execution batch with policy checks, control checkpoints, and cleanup.
 /// Never panics due to script errors: it returns them in `RunOutput`.
 pub fn run_script(controller: Arc<Controller>, code: String, opts: RunOptions) -> RunOutput {
-    let started = Instant::now();
-    // Indicator overlay: visible during the entire run and during the subsequent grace period.
-    overlay::begin_activity();
-    struct OverlayActivityGuard;
-    impl Drop for OverlayActivityGuard {
-        fn drop(&mut self) {
-            overlay::end_activity();
-        }
-    }
-    let _overlay_activity_guard = OverlayActivityGuard;
-    let timeout_ms = opts.timeout_ms.clamp(100, 600_000);
-    let deadline = started + Duration::from_millis(timeout_ms);
+    run_script_inner(Some(controller), code, opts)
+}
 
-    let stopped = Arc::new(AtomicBool::new(false));
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let tctx = TimeoutCtx {
-        stopped: stopped.clone(),
-        timed_out: timed_out.clone(),
-        deadline,
-        timeout_ms,
+/// Safe offline runner for unit tests and policy probes: it uses the same
+/// sandbox, budgets, policy gating, and local timeouts, but never acquires a
+/// desktop control batch, never calls the controller, and never touches the
+/// overlay or other desktop hooks. Native host operations are rejected.
+pub fn run_script_isolated(code: &str, opts: RunOptions) -> RunOutput {
+    run_script_inner(None, code.to_string(), opts)
+}
+
+fn run_script_inner(controller: Option<Arc<Controller>>, code: String, opts: RunOptions) -> RunOutput {
+    let id = new_run_id();
+    let attempt_started = Instant::now();
+    if code.len() > MAX_SCRIPT_BYTES {
+        let msg = format!(
+            "script is too large ({} bytes; maximum {} bytes)",
+            code.len(),
+            MAX_SCRIPT_BYTES
+        );
+        return preflight_output(id, RunState::Rejected, "script_too_large", msg, attempt_started);
+    }
+    let timeout_ms = opts.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+    let max_images = opts.max_images.min(DEFAULT_MAX_IMAGES);
+    let policy = Rc::new(policy::Policy::from_env());
+    let inputs = InputOwnership::new();
+
+    // Queue acquisition is governed by the control module's FIFO/timeout; the
+    // script execution timeout starts only once this batch owns control.
+    let acquired_batch = if controller.is_some() {
+        match control::Batch::acquire() {
+            Ok(batch) => Some(batch),
+            Err(err) => {
+                let (state, code) = if control::cancelled() {
+                    (RunState::Cancelled, "cancelled")
+                } else {
+                    (RunState::Rejected, "control_unavailable")
+                };
+                return preflight_output(id, state, code, err, attempt_started);
+            }
+        }
+    } else {
+        None
+    };
+    let started = Instant::now();
+
+    let (gate, mut cleanup) = if let Some(controller) = controller {
+        let batch = match acquired_batch {
+            Some(batch) => batch,
+            None => {
+                let msg = "control batch acquisition failed".to_string();
+                return preflight_output(
+                    id,
+                    RunState::Rejected,
+                    "control_unavailable",
+                    msg,
+                    started,
+                );
+            }
+        };
+        let gate = Gate::new_managed(started, timeout_ms, batch, inputs.clone());
+        let cleanup = BatchCleanupGuard {
+            controller: Some(controller),
+            gate: gate.clone(),
+            finished: false,
+        };
+        (gate, cleanup)
+    } else {
+        let gate = Gate::new_isolated(started, timeout_ms, inputs.clone());
+        let cleanup = BatchCleanupGuard {
+            controller: None,
+            gate: gate.clone(),
+            finished: false,
+        };
+        (gate, cleanup)
     };
 
-    let inputs = InputOwnership::new();
-    struct InputCleanupGuard(InputOwnership);
-    impl Drop for InputCleanupGuard {
+    // Indicator overlay only for managed desktop batches (never in isolated mode).
+    struct OverlayActivityGuard {
+        active: bool,
+    }
+    impl Drop for OverlayActivityGuard {
         fn drop(&mut self) {
-            self.0.release_all();
+            if self.active {
+                overlay::end_activity();
+            }
         }
     }
-    // Safety net: release owned inputs even on early returns or unwinding.
-    let _input_cleanup_guard = InputCleanupGuard(inputs.clone());
-    let state = Rc::new(RefCell::new(HostState::new(
-        opts.max_images,
-        inputs.clone(),
-    )));
+    let overlay_guard = if gate.managed() {
+        overlay::begin_activity();
+        OverlayActivityGuard { active: true }
+    } else {
+        OverlayActivityGuard { active: false }
+    };
+
+    let state = Rc::new(RefCell::new(HostState::new(max_images, inputs.clone())));
     let rt = match Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
-            return failed_output(
-                format!("failed to initialize QuickJS runtime: {e}"),
-                &state,
-                started,
-            );
+            let msg = format!("failed to initialize QuickJS runtime: {e}");
+            return early_failed_output(id, "runtime_error", msg, &state, &gate, &mut cleanup, started);
         }
     };
     rt.set_memory_limit(128 * 1024 * 1024);
     rt.set_max_stack_size(1024 * 1024);
     {
-        let ih_stopped = stopped.clone();
-        let ih_timed_out = timed_out.clone();
-        rt.set_interrupt_handler(Some(Box::new(move || {
-            if Instant::now() >= deadline {
-                ih_timed_out.store(true, Ordering::Relaxed);
-                ih_stopped.store(true, Ordering::Relaxed);
-                true
-            } else {
-                false
-            }
-        })));
+        let ih_gate = gate.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || ih_gate.interrupt_check())));
     }
 
     let ctx = match Context::full(&rt) {
         Ok(ctx) => ctx,
         Err(e) => {
-            return failed_output(
-                format!("failed to initialize QuickJS context: {e}"),
-                &state,
-                started,
-            );
+            let msg = format!("failed to initialize QuickJS context: {e}");
+            drop(rt);
+            return early_failed_output(id, "runtime_error", msg, &state, &gate, &mut cleanup, started);
         }
     };
 
-    let run_result: Result<String, String> =
-        ctx.with(|ctx| run_in_context(ctx, &controller, &code, &state, &tctx));
-    // Best-effort cleanup on success, script error, or timeout.
-    inputs.release_all();
+    let controller_for_run = cleanup.controller.clone();
+    let run_result: Result<String, String> = ctx.with(|ctx| {
+        run_in_context(ctx, controller_for_run, &code, &state, &gate, &policy)
+    });
+    // Drop JS context/runtime first so host closures release their gate reference.
+    drop(ctx);
+    drop(rt);
 
+    let stop_info = gate.final_stop();
+    sync_pause_state(&state, &gate);
+    let paused_ms = gate.paused_duration().as_secs_f64() * 1000.0;
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let timed_out_flag = timed_out.load(Ordering::Relaxed);
-    let st = state.borrow();
+    let (logs, images, last_error, screenshots, screenshots_ms, host_calls) =
+        snapshot_state(&state);
+    // Release inputs, finish controller batch state, and drop the control batch on every exit.
+    cleanup.finish();
+    drop(overlay_guard);
+
     let timings = RunTimings {
         total_ms,
-        screenshots: st.screenshots,
-        screenshots_ms: st.screenshots_ms,
-        host_calls: st.host_calls,
+        paused_ms,
+        screenshots,
+        screenshots_ms,
+        host_calls,
     };
-    let logs: Vec<String> = st.logs.clone();
-    let images: Vec<ImageOut> = st.images.clone();
+
+    if let Some(stop) = stop_info {
+        return failure_output(
+            id,
+            state_for_error_code(stop.code),
+            stop.code,
+            stop.message,
+            logs,
+            images,
+            timings,
+        );
+    }
 
     match run_result {
         Ok(result_json) => {
-            if timed_out_flag {
-                return failure_output(tctx.timeout_error(), logs, images, timings);
-            }
             let parsed: Value = serde_json::from_str(&result_json).unwrap_or(Value::Null);
-            let result_text = parsed
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let result_text = truncate(
+                parsed
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                MAX_RESULT_CHARS,
+            );
             let mut text_parts: Vec<String> = Vec::new();
             if !result_text.trim().is_empty() {
-                text_parts.push(truncate(&result_text, 16_000));
+                text_parts.push(result_text.clone());
             }
             if !logs.is_empty() {
-                text_parts.push(format!("[console]\n{}", truncate(&logs.join("\n"), 8_000)));
+                text_parts.push(format!(
+                    "[console]\n{}",
+                    truncate(&logs.join("\n"), MAX_LOGS_OUTPUT_CHARS)
+                ));
             }
             if text_parts.is_empty() {
                 if images.is_empty() {
@@ -286,104 +800,149 @@ pub fn run_script(controller: Arc<Controller>, code: String, opts: RunOptions) -
                     ));
                 }
             }
+            let text = truncate(&text_parts.join("\n\n"), MAX_OUTPUT_CHARS);
             RunOutput {
+                id,
+                state: RunState::Completed,
                 ok: true,
-                text: text_parts.join("\n\n"),
+                text,
                 result_text,
                 logs,
                 images,
                 error: None,
+                error_info: None,
                 timings,
             }
         }
         Err(err) => {
-            let err = if timed_out_flag {
-                tctx.timeout_error()
-            } else {
-                err
-            };
-            failure_output(err, logs, images, timings)
+            let (state, code, message) = classify_run_error(&err, &last_error);
+            failure_output(id, state, &code, message, logs, images, timings)
         }
     }
 }
 
+fn early_failed_output(
+    id: String,
+    code: &str,
+    message: String,
+    state: &Rc<RefCell<HostState>>,
+    gate: &Gate,
+    cleanup: &mut BatchCleanupGuard,
+    started: Instant,
+) -> RunOutput {
+    let stopped = gate.final_stop();
+    sync_pause_state(state, gate);
+    let paused_ms = gate.paused_duration().as_secs_f64() * 1000.0;
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let (logs, images, _last_error, screenshots, screenshots_ms, host_calls) =
+        snapshot_state(state);
+    cleanup.finish();
+    let timings = RunTimings {
+        total_ms,
+        paused_ms,
+        screenshots,
+        screenshots_ms,
+        host_calls,
+    };
+    if let Some(stop) = stopped {
+        return failure_output(
+            id,
+            state_for_error_code(stop.code),
+            stop.code,
+            stop.message,
+            logs,
+            images,
+            timings,
+        );
+    }
+    failure_output(id, state_for_error_code(code), code, message, logs, images, timings)
+}
+
+fn classify_run_error(err: &str, last_error: &Option<(String, String)>) -> (RunState, String, String) {
+    if let Some((code, message)) = last_error {
+        if !message.is_empty() && err.contains(message) {
+            return (state_for_error_code(code), code.clone(), err.to_string());
+        }
+    }
+    (RunState::Failed, "runtime_error".to_string(), err.to_string())
+}
+
+fn preflight_output(id: String, state: RunState, code: &str, message: String, started: Instant) -> RunOutput {
+    let timings = RunTimings {
+        total_ms: started.elapsed().as_secs_f64() * 1000.0,
+        ..Default::default()
+    };
+    failure_output(id, state, code, message, Vec::new(), Vec::new(), timings)
+}
+
 fn failure_output(
+    id: String,
+    state: RunState,
+    code: &str,
     err: String,
     logs: Vec<String>,
     images: Vec<ImageOut>,
     timings: RunTimings,
 ) -> RunOutput {
+    let err = truncate(&err, MAX_ERROR_CHARS);
     RunOutput {
+        id,
+        state,
         ok: false,
         text: error_text(&err, &logs),
         result_text: String::new(),
         logs,
         images,
-        error: Some(err),
+        error: Some(err.clone()),
+        error_info: Some(RunError::new(code, err)),
         timings,
     }
 }
 
-fn failed_output(message: String, state: &Rc<RefCell<HostState>>, started: Instant) -> RunOutput {
-    let st = state.borrow();
-    RunOutput {
-        ok: false,
-        text: format!("ERROR: {message}"),
-        result_text: String::new(),
-        logs: st.logs.clone(),
-        images: st.images.clone(),
-        error: Some(message),
-        timings: RunTimings {
-            total_ms: started.elapsed().as_secs_f64() * 1000.0,
-            screenshots: st.screenshots,
-            screenshots_ms: st.screenshots_ms,
-            host_calls: st.host_calls,
-        },
-    }
-}
-
 fn error_text(err: &str, logs: &[String]) -> String {
-    let mut s = format!("ERROR: {}", truncate(err, 8_000));
+    let mut s = format!("ERROR: {}", truncate(err, MAX_ERROR_CHARS));
     if !logs.is_empty() {
         s.push_str("\n\n[console]\n");
-        s.push_str(&truncate(&logs.join("\n"), 8_000));
+        s.push_str(&truncate(&logs.join("\n"), MAX_LOGS_OUTPUT_CHARS));
     }
-    s
+    truncate(&s, MAX_OUTPUT_CHARS)
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(max_chars).collect();
-    out.push_str("\n...(truncated)");
+    const SUFFIX: &str = "\n...(truncated)";
+    let suffix_len = SUFFIX.chars().count();
+    if max_chars <= suffix_len {
+        return s.chars().take(max_chars).collect();
+    }
+    let mut out: String = s.chars().take(max_chars - suffix_len).collect();
+    out.push_str(SUFFIX);
     out
 }
 
 fn run_in_context(
     ctx: Ctx<'_>,
-    controller: &Arc<Controller>,
+    controller: Option<Arc<Controller>>,
     code: &str,
     state: &Rc<RefCell<HostState>>,
-    tctx: &TimeoutCtx,
+    gate: &Gate,
+    policy: &Rc<policy::Policy>,
 ) -> Result<String, String> {
     let host_fn = {
-        let controller = controller.clone();
+        let controller = controller;
         let state = state.clone();
-        let stopped = tctx.stopped.clone();
-        let timed_out = tctx.timed_out.clone();
-        let deadline = tctx.deadline;
-        let timeout_ms = tctx.timeout_ms;
+        let gate = gate.clone();
+        let policy = policy.clone();
         move |method: String, args_json: String| -> String {
             host_call(
-                &controller,
+                controller.as_ref(),
                 &state,
+                &gate,
+                &policy,
                 &method,
                 &args_json,
-                &stopped,
-                &timed_out,
-                deadline,
-                timeout_ms,
             )
         }
     };
@@ -558,31 +1117,75 @@ fn remap_eval_lines(line: &str) -> String {
 // Host bridge
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+fn host_error_json(code: &str, message: &str) -> String {
+    json!({ "ok": false, "error": message, "code": code }).to_string()
+}
+
+fn classify_host_error(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "timed_out"
+    } else if lower.contains("cancelled") || lower.contains("canceled") || lower.contains("emergency") {
+        "cancelled"
+    } else if lower.contains("budget")
+        || lower.contains("limit reached")
+        || lower.contains("too many")
+        || lower.contains("too large")
+    {
+        "budget_exceeded"
+    } else if lower.contains("trust")
+        || lower.contains("digest")
+        || lower.contains("tamper")
+        || lower.contains("approval")
+        || lower.contains("reparse")
+    {
+        "flow_integrity"
+    } else if lower.contains("disabled in isolated") {
+        "desktop_unavailable"
+    } else {
+        "host_error"
+    }
+}
+
 fn host_call(
-    controller: &Controller,
+    controller: Option<&Arc<Controller>>,
     state: &Rc<RefCell<HostState>>,
+    gate: &Gate,
+    policy: &policy::Policy,
     method: &str,
     args_json: &str,
-    stopped: &Arc<AtomicBool>,
-    timed_out: &Arc<AtomicBool>,
-    deadline: Instant,
-    timeout_ms: u64,
 ) -> String {
+    // Cooperative checkpoint before every host operation (including log/help).
+    if let Err(stop) = gate.checkpoint() {
+        sync_pause_state(state, gate);
+        state.borrow_mut().remember_error(stop.code, &stop.message);
+        return host_error_json(stop.code, &stop.message);
+    }
+    sync_pause_state(state, gate);
+
+    let args: Value = if args_json.trim().is_empty() || args_json.trim() == "null" {
+        Value::Null
+    } else {
+        match serde_json::from_str(args_json) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("invalid host arguments: {e}");
+                state.borrow_mut().remember_error("invalid_arguments", &msg);
+                return host_error_json("invalid_arguments", &msg);
+            }
+        }
+    };
+
+    // Gate every host operation, including logging, help, and nested flow code.
+    if let Err(err) = policy.check(method, &args) {
+        state.borrow_mut().remember_error("permission_denied", &err);
+        return host_error_json("permission_denied", &err);
+    }
+
     if method == "log" {
-        let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
         let level = args.get("level").and_then(Value::as_str).unwrap_or("log");
         let message = args.get("message").and_then(Value::as_str).unwrap_or("");
-        let mut st = state.borrow_mut();
-        if st.logs.len() < 200 {
-            let prefix = match level {
-                "warn" => "WARN: ",
-                "error" => "ERROR: ",
-                "info" | "debug" => "",
-                _ => "",
-            };
-            st.logs.push(format!("{prefix}{message}"));
-        }
+        state.borrow_mut().push_log(level, message);
         return json!({ "ok": true, "value": null }).to_string();
     }
 
@@ -591,38 +1194,28 @@ fn host_call(
         st.host_calls = st.host_calls.saturating_add(1);
     }
 
-    let args: Value = if args_json.trim().is_empty() || args_json.trim() == "null" {
-        Value::Null
-    } else {
-        match serde_json::from_str(args_json) {
-            Ok(v) => v,
-            Err(e) => {
-                return json!({ "ok": false, "error": format!("invalid host arguments: {e}") })
-                    .to_string();
-            }
-        }
-    };
+    let result = dispatch(controller, state, gate, method, &args);
 
-    if stopped.load(Ordering::Relaxed) || Instant::now() >= deadline {
-        timed_out.store(true, Ordering::Relaxed);
-        return json!({ "ok": false, "error": format!("script timed out after {timeout_ms} ms") })
-            .to_string();
+    // Check cancellation/timeout/pause again after any native call before returning to JS.
+    if let Err(stop) = gate.checkpoint() {
+        sync_pause_state(state, gate);
+        state.borrow_mut().remember_error(stop.code, &stop.message);
+        return host_error_json(stop.code, &stop.message);
     }
-
-    let result = dispatch(
-        controller, state, method, &args, stopped, timed_out, deadline, timeout_ms,
-    );
+    sync_pause_state(state, gate);
 
     match result {
         Ok(value) => json!({ "ok": true, "value": value }).to_string(),
         Err(e) => {
-            let msg = if timed_out.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                timed_out.store(true, Ordering::Relaxed);
-                format!("script timed out after {timeout_ms} ms")
-            } else {
-                e.to_string()
-            };
-            json!({ "ok": false, "error": msg }).to_string()
+            let msg = e.to_string();
+            if let Some(stop) = gate.stop_error() {
+                sync_pause_state(state, gate);
+                state.borrow_mut().remember_error(stop.code, &stop.message);
+                return host_error_json(stop.code, &stop.message);
+            }
+            let code = classify_host_error(&msg);
+            state.borrow_mut().remember_error(code, &msg);
+            host_error_json(code, &msg)
         }
     }
 }
@@ -654,6 +1247,16 @@ fn preview_text(text: &str, max_chars: usize) -> String {
 /// Overlay label for typing text, counting characters without exposing payload.
 fn type_overlay_label(text: &str) -> String {
     format!("Type {} chars", text.chars().count())
+}
+
+/// Response `value` for `uia.setValue`: protected/password fields never echo the supplied
+/// value, whether the write used ValuePattern or the keyboard fallback.
+fn uia_set_value_echo(protected: bool, value: &str) -> String {
+    if protected {
+        String::new()
+    } else {
+        value.to_string()
+    }
 }
 
 fn uia_hwnd(state: &Rc<RefCell<HostState>>) -> jump_core::Result<i64> {
@@ -729,12 +1332,61 @@ fn flow_path(name: &str) -> jump_core::Result<PathBuf> {
     Ok(flows_dir().join(format!("{name}.js")))
 }
 
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…"
+    }
+}
+
+fn flow_description(text: &str) -> String {
+    let desc = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("// @description:").map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+    let flat = desc.replace(['\r', '\n', '\t'], " ");
+    clip_chars(flat.trim(), MAX_FLOW_DESCRIPTION_CHARS)
+}
+
+fn read_flow_preview(path: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    if meta.len() > MAX_FLOW_BYTES as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    let mut limited = file.take((MAX_FLOW_BYTES as u64) + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > MAX_FLOW_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn flows_list() -> Vec<Value> {
-    let mut out = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     let Ok(rd) = std::fs::read_dir(flows_dir()) else {
-        return out;
+        return Vec::new();
     };
+    let mut inspected = 0usize;
     for entry in rd.flatten() {
+        inspected += 1;
+        if inspected > MAX_FLOW_SCAN_ENTRIES * 4 || names.len() >= MAX_FLOW_SCAN_ENTRIES {
+            break;
+        }
         let path = entry.path();
         let is_js = path
             .extension()
@@ -747,44 +1399,45 @@ fn flows_list() -> Vec<Value> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        if !valid_flow_name(stem) {
+            continue;
+        }
+        names.push(stem.to_string());
+    }
+    names.sort();
+    names.dedup();
+    let mut out = Vec::new();
+    for name in names.into_iter().take(MAX_FLOW_LIST_ENTRIES) {
+        let Ok(path) = flow_path(&name) else {
             continue;
         };
-        let description = text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("// @description:").map(|s| s.trim().to_string()))
-            .unwrap_or_default();
-        out.push(json!({
-            "name": stem,
-            "description": description,
-            "chars": text.chars().count(),
-        }));
+        // Verified flows expose their description; unverified local files are still
+        // listed by bounded metadata so caps are observable, but their untrusted
+        // description content is never surfaced (and read/run still fail closed).
+        if let Ok(text) = policy::read_flow(&path) {
+            out.push(json!({
+                "name": name,
+                "description": flow_description(&text),
+                "chars": text.chars().count(),
+            }));
+        } else if let Some(text) = read_flow_preview(&path) {
+            out.push(json!({
+                "name": name,
+                "description": "",
+                "chars": text.chars().count(),
+            }));
+        }
     }
-    out.sort_by(|a, b| {
-        a["name"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(b["name"].as_str().unwrap_or(""))
-    });
     out
 }
 
 fn flows_read(name: &str) -> jump_core::Result<String> {
     let path = flow_path(name)?;
-    std::fs::read_to_string(&path).map_err(|e| {
-        jump_core::JumError::NotFound(format!(
-            "flow {name:?} not found in {} ({e})",
-            flows_dir().display()
-        ))
-    })
+    policy::read_flow(&path).map_err(|e| jump_core::JumError::msg(e))
 }
 
 fn flows_save(name: &str, code: &str, description: &str) -> jump_core::Result<Value> {
     let path = flow_path(name)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| jump_core::JumError::msg(format!("create flows dir: {e}")))?;
-    }
     let desc = description.replace(['\r', '\n'], " ");
     let mut content = String::new();
     if !desc.trim().is_empty() {
@@ -794,8 +1447,14 @@ fn flows_save(name: &str, code: &str, description: &str) -> jump_core::Result<Va
     if !content.ends_with('\n') {
         content.push('\n');
     }
-    std::fs::write(&path, content)
-        .map_err(|e| jump_core::JumError::msg(format!("write flow: {e}")))?;
+    if content.len() > MAX_FLOW_BYTES {
+        return Err(jump_core::JumError::msg(format!(
+            "flow code too large ({} bytes; limit {} bytes)",
+            content.len(),
+            MAX_FLOW_BYTES
+        )));
+    }
+    policy::save_flow(&path, &content).map_err(|e| jump_core::JumError::msg(e))?;
     Ok(json!({
         "name": name,
         "path": path.to_string_lossy(),
@@ -805,11 +1464,11 @@ fn flows_save(name: &str, code: &str, description: &str) -> jump_core::Result<Va
 
 fn flows_remove(name: &str) -> jump_core::Result<bool> {
     let path = flow_path(name)?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(jump_core::JumError::msg(format!("remove flow: {e}"))),
-    }
+    let existed = std::fs::symlink_metadata(&path)
+        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    policy::forget_flow(&path).map_err(|e| jump_core::JumError::msg(e))?;
+    Ok(existed)
 }
 
 fn number_arg(args: &Value, key: &str) -> jump_core::Result<f64> {
@@ -841,30 +1500,85 @@ fn map_point(
     Ok(space.map(x, y))
 }
 
-#[allow(clippy::too_many_arguments)]
+fn profile_for_display() -> String {
+    let raw = std::env::var("JUMP_PROFILE").unwrap_or_default();
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "observe" | "supervised" | "autonomous" => normalized,
+        "" => "observe".to_string(),
+        _ => "invalid (fail closed)".to_string(),
+    }
+}
+
+fn help_text_for(gate: &Gate) -> String {
+    let allowed = match std::env::var("JUMP_ALLOWED_OPS") {
+        Ok(v) if !v.trim().is_empty() => clip_chars(v.trim(), 500),
+        _ => "(profile default)".to_string(),
+    };
+    format!(
+        "{HELP_TEXT}\n\n## Current execution grants\n- profile: {}\n- allowed ops: {}\n- control status: {}\n- isolated test mode: {}\n",
+        profile_for_display(),
+        allowed,
+        gate.control_status(),
+        if gate.managed() { "no" } else { "yes" }
+    )
+}
+
+fn dispatch_flow(gate: &Gate, method: &str, args: &Value) -> Option<jump_core::Result<Value>> {
+    match method {
+        "flows.list" => Some(Ok(json!(flows_list()))),
+        "flows.read" => {
+            let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+            Some(flows_read(name).map(Value::String))
+        }
+        "flows.save" => {
+            let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+            let code = args.get("code").and_then(Value::as_str).unwrap_or("");
+            let description = args.get("description").and_then(Value::as_str).unwrap_or("");
+            Some(flows_save(name, code, description).map(|saved| {
+                gate.record_action(format!("Save flow \"{}\"", preview_text(name, 28)));
+                saved
+            }))
+        }
+        "flows.remove" => {
+            let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+            Some(flows_remove(name).map(|removed| json!({ "removed": removed })))
+        }
+        _ => None,
+    }
+}
+
 fn dispatch(
-    controller: &Controller,
+    controller: Option<&Arc<Controller>>,
     state: &Rc<RefCell<HostState>>,
+    gate: &Gate,
     method: &str,
     args: &Value,
-    stopped: &Arc<AtomicBool>,
-    timed_out: &Arc<AtomicBool>,
-    deadline: Instant,
-    timeout_ms: u64,
 ) -> jump_core::Result<Value> {
-    let stop_check = {
-        let stopped = stopped.clone();
-        let timed_out = timed_out.clone();
-        move || {
-            if Instant::now() >= deadline {
-                timed_out.store(true, Ordering::Relaxed);
-            }
-            stopped.load(Ordering::Relaxed) || Instant::now() >= deadline
+    let Some(controller_arc) = controller else {
+        if method == "help" {
+            return Ok(Value::String(help_text_for(gate)));
         }
+        if let Some(flow_result) = dispatch_flow(gate, method, args) {
+            return flow_result;
+        }
+        return Err(jump_core::JumError::msg(format!(
+            "desktop operation {method:?} is disabled in isolated test mode"
+        )));
+    };
+    let controller: &Controller = controller_arc.as_ref();
+    if method == "help" {
+        return Ok(Value::String(help_text_for(gate)));
+    }
+    if let Some(flow_result) = dispatch_flow(gate, method, args) {
+        return flow_result;
+    }
+    let stop_check = {
+        let gate = gate.clone();
+        move || gate.poll_stop()
     };
 
     match method {
-        "help" => Ok(Value::String(HELP_TEXT.to_string())),
         "screenshot" => {
             let opts: ScreenshotOpts = parse_args(args, "screenshot options").unwrap_or_default();
             let attach = args.get("attach").and_then(Value::as_bool).unwrap_or(true);
@@ -879,11 +1593,23 @@ fn dispatch(
                         st.max_images
                     )));
                 }
+                let raw_len = shot.bytes.len();
+                if raw_len > MAX_IMAGE_BYTES_PER_IMAGE {
+                    return Err(jump_core::JumError::invalid(format!(
+                        "image budget exceeded: capture is {raw_len} bytes; per-image limit is {MAX_IMAGE_BYTES_PER_IMAGE} bytes"
+                    )));
+                }
+                if st.image_bytes.saturating_add(raw_len) > MAX_IMAGE_BYTES_TOTAL {
+                    return Err(jump_core::JumError::invalid(format!(
+                        "image budget exceeded: total attached images exceed {MAX_IMAGE_BYTES_TOTAL} bytes; use attach:false or split the work into another execute call"
+                    )));
+                }
                 let data = B64.encode(&shot.bytes);
                 st.images.push(ImageOut {
                     mime: "image/jpeg",
                     data,
                 });
+                st.image_bytes += raw_len;
                 st.coord_space = Some(CoordSpace {
                     src_x: shot.screen.x,
                     src_y: shot.screen.y,
@@ -898,12 +1624,12 @@ fn dispatch(
             // The overlay highlights only the captured area when it is a window or region;
             // a normal capture (monitor/desktop) returns the outline to all monitors.
             let region_capture = opts.window.is_some() || opts.region.is_some();
-            overlay::set_focus_region(if region_capture {
+            gate.set_focus_region(if region_capture {
                 Some(shot.screen)
             } else {
                 None
             });
-            overlay::record_action(if attach {
+            gate.record_action(if attach {
                 format!("Capture {}×{}", shot.width, shot.height)
             } else {
                 format!("Internal capture {}×{}", shot.width, shot.height)
@@ -939,7 +1665,7 @@ fn dispatch(
             } else {
                 "Click"
             };
-            overlay::record_action(format!("{verb} {sx}, {sy}"));
+            gate.record_action(format!("{verb} {sx}, {sy}"));
             Ok(json!({ "x": sx, "y": sy }))
         }
         "move" => {
@@ -953,7 +1679,7 @@ fn dispatch(
             let (sx, sy) = map_point(state, x, y, screen)?;
             let opts: MoveOpts = parse_args(&opts_val, "move options")?;
             controller.move_mouse(sx, sy, &opts)?;
-            overlay::record_action(format!("Move to {sx}, {sy}"));
+            gate.record_action(format!("Move to {sx}, {sy}"));
             Ok(json!({ "x": sx, "y": sy }))
         }
         "drag" => {
@@ -973,7 +1699,7 @@ fn dispatch(
             let (tx, ty) = map_point(state, number_arg(&to, "x")?, number_arg(&to, "y")?, screen)?;
             let opts: DragOpts = parse_args(&opts_val, "drag options")?;
             controller.drag((fx, fy), (tx, ty), &opts)?;
-            overlay::record_action(format!("Drag ({fx}, {fy}) → ({tx}, {ty})"));
+            gate.record_action(format!("Drag ({fx}, {fy}) → ({tx}, {ty})"));
             Ok(json!({
                 "from": { "x": fx, "y": fy },
                 "to": { "x": tx, "y": ty }
@@ -1002,7 +1728,7 @@ fn dispatch(
             };
             controller.scroll(pos.map(|p| p.0), pos.map(|p| p.1), dy, dx)?;
             if dy != 0 || dx != 0 {
-                overlay::record_action(if dx == 0 {
+                gate.record_action(if dx == 0 {
                     format!("Scroll {dy}")
                 } else if dy == 0 {
                     format!("Horizontal scroll {dx}")
@@ -1025,7 +1751,7 @@ fn dispatch(
             let opts_val = args.get("opts").cloned().unwrap_or(Value::Null);
             let opts: PressOpts = parse_args(&opts_val, "press options")?;
             controller.press(combo, &opts)?;
-            overlay::record_action(format!("Key {combo}"));
+            gate.record_action(format!("Key {combo}"));
             Ok(json!({ "combo": combo }))
         }
         "keyDown" => {
@@ -1034,7 +1760,7 @@ fn dispatch(
                 .and_then(Value::as_str)
                 .ok_or_else(|| jump_core::JumError::invalid("keyDown: missing 'key'"))?;
             state.borrow().inputs.key_down(key)?;
-            overlay::record_action(format!("Hold {key}"));
+            gate.record_action(format!("Hold {key}"));
             Ok(json!({ "key": key }))
         }
         "keyUp" => {
@@ -1043,7 +1769,7 @@ fn dispatch(
                 .and_then(Value::as_str)
                 .ok_or_else(|| jump_core::JumError::invalid("keyUp: missing 'key'"))?;
             state.borrow().inputs.key_up(key)?;
-            overlay::record_action(format!("Release {key}"));
+            gate.record_action(format!("Release {key}"));
             Ok(json!({ "key": key }))
         }
         "type" => {
@@ -1051,7 +1777,7 @@ fn dispatch(
             let opts_val = args.get("opts").cloned().unwrap_or(Value::Null);
             let opts: TypeOpts = parse_args(&opts_val, "type options")?;
             controller.type_text(text, &opts)?;
-            overlay::record_action(type_overlay_label(text));
+            gate.record_action(type_overlay_label(text));
             Ok(json!({ "chars": text.chars().count() }))
         }
         "windows" => {
@@ -1079,7 +1805,7 @@ fn dispatch(
                 ));
             }
             let info = controller.focus(&selector)?;
-            overlay::record_action(format!("Focus \"{}\"", preview_text(&info.title, 34)));
+            gate.record_action(format!("Focus \"{}\"", preview_text(&info.title, 34)));
             Ok(json!(info))
         }
         "launch" => {
@@ -1092,7 +1818,7 @@ fn dispatch(
             let mut launch_opts: LaunchOpts = parse_args(&opts_val, "launch options")?;
             launch_opts.app = app;
             let res = controller.launch(&launch_opts)?;
-            overlay::record_action(format!("Open \"{}\"", preview_text(&res.target, 30)));
+            gate.record_action(format!("Open \"{}\"", preview_text(&res.target, 30)));
             Ok(json!(res))
         }
         "waitForWindow" => {
@@ -1115,11 +1841,14 @@ fn dispatch(
                 .min(600_000);
             let poll = opts.get("pollMs").and_then(Value::as_u64).unwrap_or(60);
             let res = controller.wait_for_window(&selector, timeout, poll, Some(&stop_check))?;
+            if let Some(stop) = gate.stop_error() {
+                return Err(jump_core::JumError::msg(stop.message));
+            }
             match &res.found {
                 Some(w) => {
-                    overlay::record_action(format!("Window \"{}\"", preview_text(&w.title, 34)))
+                    gate.record_action(format!("Window \"{}\"", preview_text(&w.title, 34)))
                 }
-                None => overlay::record_action("Wait for window (timeout)"),
+                None => gate.record_action("Wait for window (timeout)".to_string()),
             }
             Ok(json!(res))
         }
@@ -1169,23 +1898,6 @@ fn dispatch(
                 "label": lab
             }))
         }
-        "flows.list" => Ok(json!(flows_list())),
-        "flows.read" => {
-            let name = args.get("name").and_then(Value::as_str).unwrap_or("");
-            Ok(Value::String(flows_read(name)?))
-        }
-        "flows.save" => {
-            let name = args.get("name").and_then(Value::as_str).unwrap_or("");
-            let code = args.get("code").and_then(Value::as_str).unwrap_or("");
-            let description = args.get("description").and_then(Value::as_str).unwrap_or("");
-            let saved = flows_save(name, code, description)?;
-            overlay::record_action(format!("Save flow \"{}\"", preview_text(name, 28)));
-            Ok(saved)
-        }
-        "flows.remove" => {
-            let name = args.get("name").and_then(Value::as_str).unwrap_or("");
-            Ok(json!({ "removed": flows_remove(name)? }))
-        }
         "uia.click" => {
             let id = args
                 .get("id")
@@ -1196,7 +1908,7 @@ fn dispatch(
             let info = jump_core::uia::element_info(hwnd, id)?;
             let c = info.rect.center();
             controller.click(c.x, c.y, &ClickOpts::default())?;
-            overlay::record_action(format!("UIA click \"{}\"", preview_text(&info.name, 30)));
+            gate.record_action(format!("UIA click \"{}\"", preview_text(&info.name, 30)));
             Ok(json!({ "x": c.x, "y": c.y, "name": info.name, "role": info.role, "via": "mouse" }))
         }
         "uia.invoke" => {
@@ -1217,14 +1929,14 @@ fn dispatch(
                 if let jump_core::uia::InvokeOutcome::Invoked { name } =
                     jump_core::uia::invoke(hwnd, id)?
                 {
-                    overlay::record_action(format!("UIA invoke \"{}\"", preview_text(&name, 30)));
+                    gate.record_action(format!("UIA invoke \"{}\"", preview_text(&name, 30)));
                     return Ok(json!({ "name": name, "via": "invokePattern" }));
                 }
             }
             let info = jump_core::uia::element_info(hwnd, id)?;
             let c = info.rect.center();
             controller.click(c.x, c.y, &ClickOpts::default())?;
-            overlay::record_action(format!("UIA click \"{}\"", preview_text(&info.name, 30)));
+            gate.record_action(format!("UIA click \"{}\"", preview_text(&info.name, 30)));
             Ok(json!({ "name": info.name, "via": "mouse", "x": c.x, "y": c.y }))
         }
         "uia.setValue" => {
@@ -1242,30 +1954,39 @@ fn dispatch(
                 .get("pattern")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let mut protected = false;
             if use_pattern {
-                if let jump_core::uia::SetValueOutcome::Set { name, .. } =
-                    jump_core::uia::set_value(hwnd, id, value)?
-                {
-                    overlay::record_action(format!(
-                        "UIA type {} chars into \"{}\"",
-                        value.chars().count(),
-                        preview_text(&name, 24)
-                    ));
-                    return Ok(json!({ "name": name, "value": value, "via": "valuePattern" }));
+                match jump_core::uia::set_value(hwnd, id, value)? {
+                    jump_core::uia::SetValueOutcome::Set { name, value: echoed } => {
+                        gate.record_action(format!(
+                            "UIA type {} chars into \"{}\"",
+                            value.chars().count(),
+                            preview_text(&name, 24)
+                        ));
+                        return Ok(json!({ "name": name, "value": echoed, "via": "valuePattern" }));
+                    }
+                    jump_core::uia::SetValueOutcome::FallbackKeys {
+                        protected: is_protected,
+                        ..
+                    } => {
+                        protected = is_protected;
+                    }
                 }
             }
             let info = jump_core::uia::element_info(hwnd, id)?;
+            protected = protected || info.protected;
             let c = info.rect.center();
             controller.click(c.x, c.y, &ClickOpts::default())?;
             controller.press("ctrl+a", &PressOpts::default())?;
             controller.press("backspace", &PressOpts::default())?;
             controller.type_text(value, &TypeOpts::default())?;
-            overlay::record_action(format!(
+            gate.record_action(format!(
                 "UIA type {} chars into \"{}\"",
                 value.chars().count(),
                 preview_text(&info.name, 24)
             ));
-            Ok(json!({ "name": info.name, "value": value, "via": "keys", "x": c.x, "y": c.y }))
+            let echoed = uia_set_value_echo(protected, value);
+            Ok(json!({ "name": info.name, "value": echoed, "via": "keys", "x": c.x, "y": c.y }))
         }
         "mark" => {
             let opts: WaitChangeOpts = parse_args(args, "mark options")?;
@@ -1302,8 +2023,11 @@ fn dispatch(
                 }
                 None => controller.wait_for_change(&opts, Some(&stop_check))?,
             };
+            if let Some(stop) = gate.stop_error() {
+                return Err(jump_core::JumError::msg(stop.message));
+            }
             if res.changed {
-                overlay::record_action("Change on screen");
+                gate.record_action("Change on screen".to_string());
             }
             Ok(json!(res))
         }
@@ -1313,14 +2037,14 @@ fn dispatch(
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0)
                 .clamp(0.0, 600_000.0) as u64;
-            let target = Instant::now() + Duration::from_millis(ms);
+            // Wait duration is measured in active (non-paused) execution time.
+            let started_active = gate.active_elapsed();
+            let target = started_active + Duration::from_millis(ms);
             loop {
-                if stop_check() {
-                    return Err(jump_core::JumError::msg(format!(
-                        "script timed out after {timeout_ms} ms"
-                    )));
+                if let Err(stop) = gate.checkpoint() {
+                    return Err(jump_core::JumError::msg(stop.message));
                 }
-                let now = Instant::now();
+                let now = gate.active_elapsed();
                 if now >= target {
                     break;
                 }
@@ -1374,11 +2098,11 @@ pub fn help_text() -> &'static str {
 mod tests {
     use super::*;
 
+    /// All tests use the isolated runner: no controller, control batch, overlay,
+    /// or other desktop hook is touched.
     fn run(code: &str, timeout_ms: u64) -> RunOutput {
-        let controller = Arc::new(Controller::new().expect("controller"));
-        run_script(
-            controller,
-            code.to_string(),
+        run_script_isolated(
+            code,
             RunOptions {
                 timeout_ms,
                 max_images: 8,
@@ -1392,12 +2116,16 @@ mod tests {
         assert!(r.ok, "error: {:?}", r.error);
         assert_eq!(r.result_text, "{\"sum\":42}");
         assert!(r.logs.iter().any(|l| l.contains("hi")));
+        assert_eq!(r.state, RunState::Completed);
+        assert!(r.error_info.is_none());
     }
 
     #[test]
     fn js_error_is_captured_with_location() {
         let r = run("throw new Error('boom');", 5000);
         assert!(!r.ok);
+        assert_eq!(r.state, RunState::Failed);
+        assert_eq!(r.error_code(), Some("runtime_error"));
         let err = r.error.unwrap_or_default();
         assert!(err.contains("boom"), "err: {err}");
         assert!(err.contains("jump_code.js:1"), "err: {err}");
@@ -1407,6 +2135,8 @@ mod tests {
     fn infinite_loop_times_out() {
         let r = run("while (true) {}", 250);
         assert!(!r.ok);
+        assert_eq!(r.state, RunState::TimedOut);
+        assert_eq!(r.error_code(), Some("timed_out"));
         assert!(r.error.unwrap_or_default().contains("timed out"));
     }
 
@@ -1421,46 +2151,72 @@ mod tests {
     }
 
     #[test]
-    fn click_requires_screenshot_space_or_screen_flag() {
-        let r = run("await jump.click(10, 10);", 5000);
-        assert!(!r.ok);
-        assert!(
-            r.error
-                .unwrap_or_default()
-                .contains("no attached screenshot yet")
-        );
+    fn structured_fields_and_unique_ids() {
+        let a = run("return 1;", 5000);
+        let b = run("return 2;", 5000);
+        assert!(a.ok && b.ok);
+        assert_ne!(a.id, b.id);
+        let v = a.to_structured();
+        assert_eq!(v["id"], a.id);
+        assert_eq!(v["runId"], a.id);
+        assert_eq!(v["state"], "completed");
+        assert_eq!(v["ok"], true);
+        assert!(v["error"].is_null());
     }
 
     #[test]
-    fn flows_save_list_run_remove() {
-        let name = format!("__jump_test_{}", std::process::id());
-        let dir = std::env::temp_dir().join(format!("jump_flows_test_{}", std::process::id()));
-        unsafe { std::env::set_var("JUMP_FLOWS_DIR", &dir) };
-        let code = format!(
-            r#"
-const s = await jump.flows.save({name:?}, 'const x = args.a || 0; return "sum=" + (x + 1);', {{description: 'test flow'}});
-const l = await jump.flows.list();
-const out = await jump.flows.run({name:?}, {{a: 41}});
-const src = await jump.flows.read({name:?});
-const rm = await jump.flows.remove({name:?});
-return {{out: out, count: l.length, desc: l[0] && l[0].description, hasHeader: src.indexOf('@description') >= 0, removed: rm.removed}};
-"#
-        );
+    fn script_size_limit_rejected_before_execution() {
+        let code = " ".repeat(MAX_SCRIPT_BYTES + 1);
         let r = run(&code, 5000);
-        let _ = std::fs::remove_dir_all(&dir);
-        unsafe { std::env::remove_var("JUMP_FLOWS_DIR") };
+        assert!(!r.ok);
+        assert_eq!(r.state, RunState::Rejected);
+        assert_eq!(r.error_code(), Some("script_too_large"));
+        assert!(r.images.is_empty());
+        let structured = r.to_structured();
+        assert_eq!(structured["error"]["code"], "script_too_large");
+    }
+
+    #[test]
+    fn isolated_native_operations_are_gated_without_desktop_hooks() {
+        let code = "try { await jump.click(10, 10, {screen:true}); return 'ran'; } catch (e) { return String(e.code || 'error'); }";
+        let r = run(code, 5000);
         assert!(r.ok, "error: {:?}", r.error);
-        assert_eq!(
-            r.result_text,
-            "{\"out\":\"sum=42\",\"count\":1,\"desc\":\"test flow\",\"hasHeader\":true,\"removed\":true}"
+        assert!(
+            r.result_text == "permission_denied" || r.result_text == "desktop_unavailable",
+            "unexpected result: {}",
+            r.result_text
         );
+        assert!(r.images.is_empty());
     }
 
     #[test]
     fn saved_flows_are_sandboxed_js_only() {
-        let r = run("try { await jump.flows.read('../secret'); return 'bad'; } catch (e) { return 'rejected'; }", 5000);
+        let r = run(
+            "try { await jump.flows.read('../secret'); return 'bad'; } catch (e) { return 'rejected'; }",
+            5000,
+        );
         assert!(r.ok, "error: {:?}", r.error);
         assert_eq!(r.result_text, "rejected");
+    }
+
+    #[test]
+    fn flow_names_and_descriptions_are_bounded() {
+        assert!(valid_flow_name("save-note_1.v2"));
+        assert!(!valid_flow_name("../secret"));
+        assert!(!valid_flow_name(".hidden"));
+        assert!(!valid_flow_name("a/b"));
+        let huge = format!("// @description: {}\nreturn 1;", "x".repeat(500));
+        let desc = flow_description(&huge);
+        assert!(desc.chars().count() <= MAX_FLOW_DESCRIPTION_CHARS);
+    }
+
+    #[test]
+    fn output_truncation_respects_budget() {
+        let long = "a".repeat(500);
+        let cut = truncate(&long, 50);
+        assert!(cut.chars().count() <= 50);
+        assert!(cut.contains("truncated"));
+        assert_eq!(truncate("short", 50), "short");
     }
 
     #[test]
@@ -1469,5 +2225,18 @@ return {{out: out, count: l.length, desc: l[0] && l[0].description, hasHeader: s
         let label = type_overlay_label(secret);
         assert_eq!(label, "Type 29 chars");
         assert!(!label.contains(secret));
+    }
+
+    #[test]
+    fn uia_set_value_echo_never_returns_protected_values() {
+        let secret = "correct horse battery staple";
+        assert_eq!(uia_set_value_echo(true, secret), "");
+        assert!(!uia_set_value_echo(true, secret).contains(secret));
+        assert_eq!(uia_set_value_echo(false, secret), secret);
+    }
+
+    #[test]
+    fn flow_size_limit_matches_policy() {
+        assert_eq!(MAX_FLOW_BYTES as u64, policy::MAX_FLOW_BYTES);
     }
 }

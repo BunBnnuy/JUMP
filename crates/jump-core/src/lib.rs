@@ -3,6 +3,7 @@
 pub mod apps;
 pub mod capture;
 pub mod clipboard;
+pub mod control;
 pub mod controller;
 pub mod display;
 pub mod dpi;

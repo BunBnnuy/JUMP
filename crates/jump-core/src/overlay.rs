@@ -1,14 +1,20 @@
 //! Visual overlay for JUMP: indicates on screen that an AI is controlling the PC.
 //!
 //! - Blue border around all monitors.
-//! - Label “<Source app> is controlling your PC” on each monitor.
-//! - Compact panel with the last 3 actions (on the primary monitor).
+//! - Label “<Source app> is controlling your PC (reported by client, not verified)”.
+//! - Compact panel with the last 3 actions (on the primary monitor), with input values redacted.
 //! - Sky-blue cursor + ripples when sending clicks.
+//! - Persistent native Windows control panel (Pause, Continue, Emergency stop, Reactivate manually)
+//!   showing shared control status, elevation, the effective JUMP_PROFILE, and client identity.
+//!   The control panel is independent of the activity overlay and cannot be hidden by
+//!   `JUMP_OVERLAY=0` or `overlay::disable()`.
 //!
-//! Implementation: layered window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
-//! WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) covering the virtual desktop, drawn in software with
-//! `tiny-skia` + `ab_glyph` and presented with `UpdateLayeredWindow`. It is excluded from captures
-//! (`WDA_EXCLUDEFROMCAPTURE`) so the screenshots the model sees do not include the overlay.
+//! Implementation: the decorative layer is a layered window (`WS_EX_LAYERED | WS_EX_TRANSPARENT |
+//! WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) covering the virtual desktop, drawn in
+//! software with `tiny-skia` + `ab_glyph` and presented with `UpdateLayeredWindow`. It is excluded
+//! from captures (`WDA_EXCLUDEFROMCAPTURE`) so the screenshots the model sees do not include the
+//! overlay. The control panel is a separate native topmost tool window with real Win32 buttons,
+//! owned by its own thread, also excluded from captures (`WDA_EXCLUDEFROMCAPTURE`).
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -23,20 +29,31 @@ use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HDC,
-    HGDIOBJ, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, COLOR_BTNFACE,
+    CreateCompatibleDC, CreateDIBSection, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    GetDC, GetStockObject, GetSysColorBrush, HDC, HGDIOBJ, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, HMENU, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, PM_REMOVE,
+    PeekMessageW, RegisterClassExW, SC_CLOSE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetWindowDisplayAffinity, SetWindowPos,
+    SetWindowTextW, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_MOUSEACTIVATE,
+    WM_SETFONT, WM_SYSCOMMAND, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -56,6 +73,7 @@ const OVERLAY_TICK_MS: u64 = 33;
 // ---------------------------------------------------------------------------
 
 enum Cmd {
+    Enable,
     Begin,
     End,
     Action(String),
@@ -71,9 +89,11 @@ enum Cmd {
 }
 
 struct OverlayGlobal {
+    /// Whether the decorative activity overlay is allowed (JUMP_OVERLAY). Safety controls ignore it.
     enabled: AtomicBool,
     source: Mutex<String>,
     tx: Mutex<Option<Sender<Cmd>>>,
+    controls_started: AtomicBool,
 }
 
 static OVERLAY: OnceLock<OverlayGlobal> = OnceLock::new();
@@ -83,6 +103,7 @@ fn global() -> &'static OverlayGlobal {
         enabled: AtomicBool::new(false),
         source: Mutex::new("JUMP".to_string()),
         tx: Mutex::new(None),
+        controls_started: AtomicBool::new(false),
     })
 }
 
@@ -91,6 +112,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Converts the MCP client name (e.g. `opencode`, `claude-ai`, `codex`) into a friendly label.
+/// This is a client-reported hint only; the UI always labels it as reported, not verified.
 pub fn friendly_source_name(raw: &str) -> String {
     let r = raw.trim();
     if r.is_empty() {
@@ -118,29 +140,45 @@ pub fn friendly_source_name(raw: &str) -> String {
     } else {
         r
     };
-    mapped.chars().take(28).collect()
+    let clean = sanitize_one_line(mapped, 28);
+    if clean.is_empty() {
+        "JUMP".to_string()
+    } else {
+        clean
+    }
 }
 
-/// Enables the overlay indicating the source application (e.g. "OpenCode").
-/// Respects `JUMP_OVERLAY=0` to disable it completely.
+fn env_disables_overlay() -> bool {
+    matches!(
+        std::env::var("JUMP_OVERLAY")
+            .ok()
+            .map(|v| v.trim().to_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Enables the activity overlay indicating the source application (e.g. "OpenCode") and starts
+/// the safety control panel. `JUMP_OVERLAY=0` hides only the decorative activity overlay; native
+/// Pause / Continue / Emergency stop / Reactivate manually controls are always started.
 pub fn enable(source: &str) {
-    if let Ok(v) = std::env::var("JUMP_OVERLAY") {
-        if matches!(
-            v.trim().to_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ) {
-            return;
-        }
-    }
+    let overlay_off = env_disables_overlay();
     let g = global();
     *lock(&g.source) = friendly_source_name(source);
-    g.enabled.store(true, Ordering::Relaxed);
+    g.enabled.store(!overlay_off, Ordering::Relaxed);
+    // Safety controls are independent from the decorative overlay and ignore JUMP_OVERLAY.
+    ensure_control_thread();
+    if !overlay_off {
+        let _ = send_raw(Cmd::Enable);
+    }
 }
 
+/// Hides only the decorative activity overlay (borders, labels, action log and cursor).
+/// The native safety control panel can never be hidden through this API.
 pub fn disable() {
     let g = global();
     g.enabled.store(false, Ordering::Relaxed);
-    let _ = send(Cmd::Disable);
+    let _ = send_existing(Cmd::Disable);
 }
 
 pub fn is_enabled() -> bool {
@@ -159,9 +197,10 @@ pub fn set_source(source: &str) {
         *cur = name.clone();
     }
     let started = lock(&g.tx).is_some();
-    if started {
-        let _ = send(Cmd::Source(name));
+    if started && g.enabled.load(Ordering::Relaxed) {
+        let _ = send_existing(Cmd::Source(name));
     }
+    // The control panel thread polls the shared source and updates its own label.
 }
 
 fn send(cmd: Cmd) -> bool {
@@ -169,6 +208,20 @@ fn send(cmd: Cmd) -> bool {
     if !g.enabled.load(Ordering::Relaxed) {
         return false;
     }
+    send_raw(cmd)
+}
+
+fn send_existing(cmd: Cmd) -> bool {
+    let g = global();
+    let guard = lock(&g.tx);
+    guard
+        .as_ref()
+        .map(|tx| tx.send(cmd).is_ok())
+        .unwrap_or(false)
+}
+
+fn send_raw(cmd: Cmd) -> bool {
+    let g = global();
     let mut guard = lock(&g.tx);
     if guard.is_none() {
         let (tx, rx) = channel::<Cmd>();
@@ -202,8 +255,10 @@ pub fn end_activity() {
 }
 
 /// Records an action for the on-screen log (the last 3 are shown).
+/// Action text is sanitized and redacted here too, so sensitive input values are never logged.
 pub fn record_action(text: impl Into<String>) {
-    let text: String = text.into();
+    let raw: String = text.into();
+    let text = redact_action_text(&raw);
     if text.trim().is_empty() {
         return;
     }
@@ -335,6 +390,10 @@ impl OverlayState {
 
     fn handle(&mut self, cmd: Cmd, now: Instant) {
         match cmd {
+            Cmd::Enable => {
+                self.disabled = false;
+                self.dirty = true;
+            }
             Cmd::Begin => {
                 self.busy = self.busy.saturating_add(1);
                 // Each execute starts with the outline on all monitors; a window/region capture
@@ -348,7 +407,7 @@ impl OverlayState {
                 self.dirty = true;
             }
             Cmd::Action(text) => {
-                let clean = sanitize_one_line(&text, 140);
+                let clean = redact_action_text(&text);
                 if !clean.is_empty() {
                     self.actions.push_back(LogEntry {
                         text: clean,
@@ -751,6 +810,878 @@ impl Drop for OverlayWin {
 }
 
 // ---------------------------------------------------------------------------
+// Policy, status, and redaction helpers
+// ---------------------------------------------------------------------------
+
+const CONSERVATIVE_PROFILE: &str = "observe";
+const REPORTED_CLIENT_NOTE: &str = "reported by client, not verified";
+
+fn reported_identity_label(source: &str) -> String {
+    let clean = sanitize_one_line(source, 40);
+    let name = if clean.is_empty() { "JUMP" } else { clean.as_str() };
+    format!("{name} is controlling your PC ({REPORTED_CLIENT_NOTE})")
+}
+
+fn reported_client_line(source: &str) -> String {
+    let clean = sanitize_one_line(source, 48);
+    let name = if clean.is_empty() { "JUMP" } else { clean.as_str() };
+    format!("Client ({REPORTED_CLIENT_NOTE}): {name}")
+}
+
+/// Effective `JUMP_PROFILE` shown on screen, matching the trusted launcher policy names:
+/// `observe`, `supervised`, `autonomous`. Missing, empty, unknown, or malformed values fall back
+/// to the conservative `observe` profile so the UI never overstates permissions.
+fn effective_profile_from(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return CONSERVATIVE_PROFILE.to_string();
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "supervised" => "supervised".to_string(),
+        "autonomous" => "autonomous".to_string(),
+        "observe" => CONSERVATIVE_PROFILE.to_string(),
+        _ => CONSERVATIVE_PROFILE.to_string(),
+    }
+}
+
+fn effective_profile() -> String {
+    let raw = std::env::var("JUMP_PROFILE").ok();
+    effective_profile_from(raw.as_deref())
+}
+
+fn elevation_text(elevated: bool) -> &'static str {
+    if elevated {
+        "Administrator (elevated)"
+    } else {
+        "Standard user (not elevated)"
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn contains_word(haystack_lower: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = haystack_lower[start..].find(needle) {
+        let i = start + pos;
+        let before_ok = haystack_lower[..i]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !c.is_ascii_alphanumeric());
+        let after = i + needle.len();
+        let after_ok = haystack_lower[after..]
+            .chars()
+            .next()
+            .map_or(true, |c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = i + 1;
+    }
+    false
+}
+
+/// True only for the safe structured shapes emitted by the host, such as `Type 12 chars` or
+/// `UIA type 7 chars into "Password"`; any quoted payload, assignment, or extra token is rejected.
+fn safe_volume_description(clean: &str, lower: &str) -> bool {
+    let mut prefix = clean;
+    let mut suffix = "";
+    if let Some(idx) = lower.find(" into ") {
+        prefix = &clean[..idx];
+        suffix = clean[idx + " into ".len()..].trim();
+    } else if lower.contains(" into") || lower.contains(':') || lower.contains('=') {
+        return false;
+    }
+    if prefix.is_empty()
+        || prefix.contains('"')
+        || prefix.contains('\'')
+        || prefix.contains('`')
+        || prefix.contains('=')
+        || prefix.contains(':')
+    {
+        return false;
+    }
+    let tokens: Vec<&str> = prefix.split_whitespace().collect();
+    if tokens.len() < 3 {
+        return false;
+    }
+    let unit = tokens[tokens.len() - 1].to_ascii_lowercase();
+    if !matches!(unit.as_str(), "char" | "chars" | "character" | "characters") {
+        return false;
+    }
+    let count = tokens[tokens.len() - 2];
+    if count.is_empty() || !count.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let verb_tokens: Vec<String> = tokens[..tokens.len() - 2]
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    const ALLOWED_VERBS: &[&str] = &[
+        "uia", "jump", "clipboard", "type", "typed", "paste", "pasted", "value", "text",
+        "input", "read",
+    ];
+    if !verb_tokens
+        .iter()
+        .all(|token| ALLOWED_VERBS.contains(&token.as_str()))
+    {
+        return false;
+    }
+    if !verb_tokens.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "type" | "typed" | "paste" | "pasted" | "value" | "text" | "input" | "read"
+        )
+    }) {
+        return false;
+    }
+    if suffix.is_empty() {
+        return true;
+    }
+    let suffix_chars: Vec<char> = suffix.chars().collect();
+    if !(3..=64).contains(&suffix_chars.len()) {
+        return false;
+    }
+    if suffix_chars.first() != Some(&'"') || suffix_chars.last() != Some(&'"') {
+        return false;
+    }
+    let inner: String = suffix_chars[1..suffix_chars.len() - 1].iter().collect();
+    !inner.is_empty() && !inner.contains('"') && !inner.contains('=') && !inner.contains(':')
+}
+
+/// Defense-in-depth redaction for overlay log lines. Sensitive-looking actions without an
+/// explicit safe character-count shape are replaced entirely so values are never displayed.
+fn redact_action_text(text: &str) -> String {
+    let clean = sanitize_one_line(text, 140);
+    if clean.is_empty() {
+        return clean;
+    }
+    let lower = clean.to_ascii_lowercase();
+    let sensitive_words = [
+        "type",
+        "typed",
+        "typing",
+        "setvalue",
+        "set",
+        "paste",
+        "pasted",
+        "clipboard",
+        "keyboard",
+        "password",
+        "passcode",
+        "passwd",
+        "secret",
+        "token",
+        "credential",
+        "entered",
+        "wrote",
+        "write",
+        "value",
+        "input",
+        "filled",
+        "fill",
+        "keystroke",
+    ];
+    let mentions_sensitive = sensitive_words
+        .iter()
+        .any(|word| contains_word(&lower, word));
+    if mentions_sensitive && !safe_volume_description(&clean, &lower) {
+        return "Sensitive input redacted".to_string();
+    }
+    clean
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlStatusClass {
+    Running,
+    Paused,
+    Emergency,
+    Unknown,
+}
+
+/// Classifies the shared control status string conservatively for button availability.
+fn classify_status(status: &str, cancelled: bool) -> ControlStatusClass {
+    if cancelled {
+        return ControlStatusClass::Emergency;
+    }
+    let lower = status.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return ControlStatusClass::Unknown;
+    }
+    const EMERGENCY_WORDS: &[&str] = &[
+        "emergency",
+        "e-stop",
+        "estop",
+        "stop",
+        "stopped",
+        "stopping",
+        "halt",
+        "halted",
+        "cancel",
+        "cancelled",
+        "canceled",
+        "rearm",
+        "reactivate",
+        "reactivation",
+        "shutdown",
+    ];
+    if EMERGENCY_WORDS
+        .iter()
+        .any(|word| contains_word(&lower, word))
+    {
+        return ControlStatusClass::Emergency;
+    }
+    const PAUSED_WORDS: &[&str] = &[
+        "pause",
+        "paused",
+        "takeover",
+        "suspend",
+        "suspended",
+        "holding",
+        "hold",
+        "blocked",
+        "awaiting-continue",
+        "waiting-for-continue",
+        "awaiting continue",
+        "waiting for continue",
+    ];
+    if PAUSED_WORDS.iter().any(|word| contains_word(&lower, word)) {
+        return ControlStatusClass::Paused;
+    }
+    const RUNNING_WORDS: &[&str] = &[
+        "running",
+        "active",
+        "idle",
+        "ready",
+        "normal",
+        "armed",
+        "executing",
+        "resumed",
+        "reactivated",
+        "enabled",
+        "ok",
+        "clear",
+    ];
+    if RUNNING_WORDS
+        .iter()
+        .any(|word| contains_word(&lower, word))
+    {
+        return ControlStatusClass::Running;
+    }
+    ControlStatusClass::Unknown
+}
+
+fn status_display_text(status: &str, class: ControlStatusClass) -> String {
+    let clean = sanitize_one_line(status, 140);
+    let base = if clean.is_empty() {
+        "Status: (none reported)".to_string()
+    } else {
+        format!("Status: {clean}")
+    };
+    let full = match class {
+        ControlStatusClass::Emergency => {
+            format!("EMERGENCY STOP — automation suspended; click Reactivate manually. {base}")
+        }
+        ControlStatusClass::Paused => {
+            format!("PAUSED — automation blocked; click Continue to resume. {base}")
+        }
+        ControlStatusClass::Running | ControlStatusClass::Unknown => base,
+    };
+    truncate_chars(&full, 88)
+}
+
+// ---------------------------------------------------------------------------
+// Native Windows on-screen controls
+// ---------------------------------------------------------------------------
+
+const CLIENT_LABEL_ID: u32 = 101;
+const STATUS_LABEL_ID: u32 = 102;
+const META_LABEL_ID: u32 = 103;
+const BTN_PAUSE_ID: u32 = 201;
+const BTN_CONTINUE_ID: u32 = 202;
+const BTN_EMERGENCY_ID: u32 = 203;
+const BTN_REARM_ID: u32 = 204;
+
+static PENDING_CLICKS: OnceLock<Mutex<VecDeque<u32>>> = OnceLock::new();
+
+fn pending_clicks() -> &'static Mutex<VecDeque<u32>> {
+    PENDING_CLICKS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn ensure_control_thread() {
+    let g = global();
+    if g.controls_started
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("jump-controls".to_string())
+        .spawn(control_thread_main);
+    if spawned.is_err() {
+        g.controls_started.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ControlLayout {
+    width: i32,
+    height: i32,
+    pad: i32,
+    label_x: i32,
+    label_w: i32,
+    label_h: i32,
+    client_y: i32,
+    status_y: i32,
+    meta_y: i32,
+    buttons_y: i32,
+    button_h: i32,
+    button_x: [i32; 4],
+    button_w: [i32; 4],
+}
+
+fn control_layout(scale: f32) -> ControlLayout {
+    let s = if scale.is_finite() {
+        scale.clamp(1.0, 2.5)
+    } else {
+        1.0
+    };
+    let px = |v: f32| -> i32 { (v * s).round() as i32 };
+    let width = px(600.0).max(1);
+    let pad = px(12.0);
+    let label_x = pad;
+    let label_w = (width - pad * 2).max(1);
+    let label_h = px(20.0);
+    let client_y = pad;
+    let status_y = client_y + label_h;
+    let meta_y = status_y + label_h;
+    let buttons_y = meta_y + label_h + px(8.0);
+    let button_h = px(36.0);
+    let height = buttons_y + button_h + pad;
+    let gap = px(8.0);
+    let widths = [px(96.0), px(96.0), px(148.0), px(200.0)];
+    let total_buttons = widths[0] + widths[1] + widths[2] + widths[3] + gap * 3;
+    let mut x = pad + ((label_w - total_buttons).max(0) / 2);
+    let mut button_x = [0i32; 4];
+    let mut button_w = [0i32; 4];
+    for i in 0..4 {
+        button_x[i] = x;
+        button_w[i] = widths[i].max(1);
+        x += button_w[i] + gap;
+    }
+    ControlLayout {
+        width,
+        height,
+        pad,
+        label_x,
+        label_w,
+        label_h,
+        client_y,
+        status_y,
+        meta_y,
+        buttons_y,
+        button_h,
+        button_x,
+        button_w,
+    }
+}
+
+fn panel_position(
+    work_x: i32,
+    work_y: i32,
+    work_w: i32,
+    work_h: i32,
+    panel_w: i32,
+    panel_h: i32,
+    margin: i32,
+) -> (i32, i32) {
+    let max_x = work_x + work_w - panel_w - margin;
+    let max_y = work_y + work_h - panel_h - margin;
+    let x = max_x.max(work_x + margin);
+    let y = max_y.max(work_y + margin);
+    (x, y)
+}
+
+fn control_button_states(class: ControlStatusClass) -> [bool; 4] {
+    match class {
+        ControlStatusClass::Running => [true, false, true, false],
+        ControlStatusClass::Paused => [false, true, true, false],
+        ControlStatusClass::Emergency => [false, false, true, true],
+        ControlStatusClass::Unknown => [true, true, true, true],
+    }
+}
+
+unsafe extern "system" fn control_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u32;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if code == BN_CLICKED
+                && (BTN_PAUSE_ID..=BTN_REARM_ID).contains(&id)
+            {
+                lock(pending_clicks()).push_back(id);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_CLOSE => LRESULT(0),
+        WM_SYSCOMMAND => {
+            if (wparam.0 as u32 & 0xFFF0) == SC_CLOSE {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            unsafe {
+                let _ = SetBkMode(hdc, TRANSPARENT);
+                let _ = SetTextColor(hdc, COLORREF(0x0020_2020));
+            }
+            let brush = unsafe { GetSysColorBrush(COLOR_BTNFACE) };
+            LRESULT(brush.0 as isize)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn create_control_child(
+    parent: HWND,
+    class: PCWSTR,
+    text: PCWSTR,
+    style: WINDOW_STYLE,
+    id: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    hinst: HINSTANCE,
+    font: HGDIOBJ,
+) -> Option<HWND> {
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            text,
+            style,
+            x,
+            y,
+            w,
+            h,
+            Some(parent),
+            Some(HMENU(id as usize as *mut c_void)),
+            Some(hinst),
+            None,
+        )
+    }
+    .ok()?;
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+    }
+    Some(hwnd)
+}
+
+fn wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn set_label_text(hwnd: HWND, cache: &mut Option<String>, text: &str) {
+    if cache.as_deref() == Some(text) {
+        return;
+    }
+    let wide = wide_null(text);
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+    }
+    *cache = Some(text.to_string());
+}
+
+fn is_process_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+struct ControlPanel {
+    hwnd: HWND,
+    client_label: HWND,
+    status_label: HWND,
+    meta_label: HWND,
+    buttons: [HWND; 4],
+    cached_client: Option<String>,
+    cached_status: Option<String>,
+    cached_meta: Option<String>,
+    cached_enabled: [Option<bool>; 4],
+    elevated: bool,
+    last_topmost: Instant,
+}
+
+impl ControlPanel {
+    fn create() -> Option<Self> {
+        ensure_dpi_awareness();
+        let monitors = display::list_monitors().unwrap_or_default();
+        let (work, scale) = match display::primary_monitor(&monitors) {
+            Some(monitor) => (
+                monitor.work,
+                (monitor.scale as f32).clamp(1.0, 2.5),
+            ),
+            None => (display::virtual_screen(), 1.0f32),
+        };
+        let layout = control_layout(scale);
+        let margin = (12.0 * scale).round() as i32;
+        let (x, y) = panel_position(
+            work.x,
+            work.y,
+            work.width,
+            work.height,
+            layout.width,
+            layout.height,
+            margin,
+        );
+
+        unsafe {
+            let module = GetModuleHandleW(None).ok()?;
+            let hinst = HINSTANCE(module.0);
+            let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: Default::default(),
+                lpfnWndProc: Some(control_wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: Default::default(),
+                hCursor: cursor,
+                hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+                lpszMenuName: PCWSTR::null(),
+                lpszClassName: w!("JumpControlWindow"),
+                hIconSm: Default::default(),
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+            let hwnd = match CreateWindowExW(
+                ex_style,
+                w!("JumpControlWindow"),
+                w!("JUMP controls"),
+                WS_POPUP | WS_BORDER,
+                x,
+                y,
+                layout.width,
+                layout.height,
+                None,
+                None,
+                Some(hinst),
+                None,
+            ) {
+                Ok(hwnd) if !hwnd.0.is_null() => hwnd,
+                _ => return None,
+            };
+
+            // The safety controls must never leak into DXGI/GDI screenshot captures.
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+
+            let font = GetStockObject(DEFAULT_GUI_FONT);
+            let label_style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0);
+            let push_style =
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32);
+            let emergency_style =
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_DEFPUSHBUTTON as u32);
+
+            let children = (|| -> Option<(HWND, HWND, HWND, [HWND; 4])> {
+                let client_label = create_control_child(
+                    hwnd,
+                    w!("STATIC"),
+                    w!(""),
+                    label_style,
+                    CLIENT_LABEL_ID,
+                    layout.label_x,
+                    layout.client_y,
+                    layout.label_w,
+                    layout.label_h,
+                    hinst,
+                    font,
+                )?;
+                let status_label = create_control_child(
+                    hwnd,
+                    w!("STATIC"),
+                    w!(""),
+                    label_style,
+                    STATUS_LABEL_ID,
+                    layout.label_x,
+                    layout.status_y,
+                    layout.label_w,
+                    layout.label_h,
+                    hinst,
+                    font,
+                )?;
+                let meta_label = create_control_child(
+                    hwnd,
+                    w!("STATIC"),
+                    w!(""),
+                    label_style,
+                    META_LABEL_ID,
+                    layout.label_x,
+                    layout.meta_y,
+                    layout.label_w,
+                    layout.label_h,
+                    hinst,
+                    font,
+                )?;
+                let buttons = [
+                    create_control_child(
+                        hwnd,
+                        w!("BUTTON"),
+                        w!("Pause"),
+                        push_style,
+                        BTN_PAUSE_ID,
+                        layout.button_x[0],
+                        layout.buttons_y,
+                        layout.button_w[0],
+                        layout.button_h,
+                        hinst,
+                        font,
+                    )?,
+                    create_control_child(
+                        hwnd,
+                        w!("BUTTON"),
+                        w!("Continue"),
+                        push_style,
+                        BTN_CONTINUE_ID,
+                        layout.button_x[1],
+                        layout.buttons_y,
+                        layout.button_w[1],
+                        layout.button_h,
+                        hinst,
+                        font,
+                    )?,
+                    create_control_child(
+                        hwnd,
+                        w!("BUTTON"),
+                        w!("Emergency stop"),
+                        emergency_style,
+                        BTN_EMERGENCY_ID,
+                        layout.button_x[2],
+                        layout.buttons_y,
+                        layout.button_w[2],
+                        layout.button_h,
+                        hinst,
+                        font,
+                    )?,
+                    create_control_child(
+                        hwnd,
+                        w!("BUTTON"),
+                        w!("Reactivate manually"),
+                        push_style,
+                        BTN_REARM_ID,
+                        layout.button_x[3],
+                        layout.buttons_y,
+                        layout.button_w[3],
+                        layout.button_h,
+                        hinst,
+                        font,
+                    )?,
+                ];
+                Some((client_label, status_label, meta_label, buttons))
+            })();
+
+            let Some((client_label, status_label, meta_label, buttons)) = children else {
+                let _ = DestroyWindow(hwnd);
+                return None;
+            };
+
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+
+            let mut panel = Self {
+                hwnd,
+                client_label,
+                status_label,
+                meta_label,
+                buttons,
+                cached_client: None,
+                cached_status: None,
+                cached_meta: None,
+                cached_enabled: [None; 4],
+                elevated: is_process_elevated(),
+                last_topmost: Instant::now(),
+            };
+            panel.refresh();
+            Some(panel)
+        }
+    }
+
+    fn refresh(&mut self) {
+        let source = lock(&global().source).clone();
+        let status_raw = crate::control::status();
+        let cancelled = crate::control::cancelled();
+        let class = classify_status(&status_raw, cancelled);
+
+        let client_text = truncate_chars(&reported_client_line(&source), 86);
+        let status_text = status_display_text(&status_raw, class);
+        let meta_text = truncate_chars(
+            &format!(
+                "Elevation: {}   |   Profile (JUMP_PROFILE): {}",
+                elevation_text(self.elevated),
+                effective_profile()
+            ),
+            86,
+        );
+
+        unsafe {
+            set_label_text(self.client_label, &mut self.cached_client, &client_text);
+            set_label_text(self.status_label, &mut self.cached_status, &status_text);
+            set_label_text(self.meta_label, &mut self.cached_meta, &meta_text);
+        }
+
+        let states = control_button_states(class);
+        for (i, state) in states.into_iter().enumerate() {
+            if self.cached_enabled[i] != Some(state) {
+                unsafe {
+                    let _ = EnableWindow(self.buttons[i], state);
+                }
+                self.cached_enabled[i] = Some(state);
+            }
+        }
+
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_topmost) >= Duration::from_millis(1000) {
+            self.assert_topmost();
+            self.last_topmost = now;
+        }
+    }
+
+    fn assert_topmost(&self) {
+        unsafe {
+            let _ = SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
+impl Drop for ControlPanel {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+fn apply_control_click(id: u32) {
+    match id {
+        BTN_PAUSE_ID => crate::control::pause(),
+        BTN_CONTINUE_ID => crate::control::resume(),
+        BTN_EMERGENCY_ID => crate::control::emergency(),
+        BTN_REARM_ID => crate::control::rearm(),
+        _ => {}
+    }
+}
+
+fn control_thread_main() {
+    let mut panel: Option<ControlPanel> = None;
+    let mut last_poll = Instant::now();
+    let mut force_poll = true;
+    loop {
+        pump_messages();
+        let clicks: Vec<u32> = {
+            let mut queued = lock(pending_clicks());
+            queued.drain(..).collect()
+        };
+        if !clicks.is_empty() {
+            if clicks.contains(&BTN_EMERGENCY_ID) {
+                // Emergency stop always wins over any other click in the same batch.
+                crate::control::emergency();
+            } else {
+                for id in clicks {
+                    apply_control_click(id);
+                }
+            }
+            force_poll = true;
+        }
+
+        if panel.is_none() {
+            panel = ControlPanel::create();
+            if panel.is_none() {
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            force_poll = true;
+        }
+
+        let now = Instant::now();
+        if force_poll || now.saturating_duration_since(last_poll) >= Duration::from_millis(80) {
+            if let Some(panel) = panel.as_mut() {
+                panel.refresh();
+            }
+            last_poll = now;
+            force_poll = false;
+        }
+        pump_messages();
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Fonts and text (ab_glyph)
 // ---------------------------------------------------------------------------
 
@@ -1039,7 +1970,7 @@ fn local_hms() -> String {
 }
 
 fn pill_info(bold: Option<&FontArc>, source: &str, s: f32) -> (f32, f32, f32, f32, f32, f32) {
-    let label = format!("{source} is controlling your PC");
+    let label = reported_identity_label(source);
     let label_size = 16.0 * s;
     let label_w = bold
         .map(|f| text_width(f, label_size, &label))
@@ -1076,7 +2007,7 @@ fn draw_pill(
     pill_y: f32,
     s: f32,
 ) {
-    let label = format!("{source} is controlling your PC");
+    let label = reported_identity_label(source);
     let (pill_w, pill_h, pad_x, dot_r, gap, label_size) = pill_info(bold, source, s);
 
     fill_rounded(
@@ -1372,5 +2303,191 @@ fn draw_log_panel(
             );
         }
         row_y += row_h;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reported_client_identity_is_labeled_unverified() {
+        let label = reported_identity_label("OpenCode");
+        assert!(label.contains("OpenCode"));
+        assert!(label.contains("reported by client"));
+        assert!(label.contains("not verified"));
+
+        let panel_line = reported_client_line("OpenCode");
+        assert!(panel_line.contains("OpenCode"));
+        assert!(panel_line.contains("reported by client"));
+        assert!(panel_line.contains("not verified"));
+    }
+
+    #[test]
+    fn friendly_source_sanitizes_client_input() {
+        assert_eq!(friendly_source_name("opencode"), "OpenCode");
+        assert_eq!(friendly_source_name("  "), "JUMP");
+        let odd = friendly_source_name("Evil\nClient\tName");
+        assert!(!odd.contains('\n'));
+        assert!(!odd.contains('\t'));
+        assert_eq!(friendly_source_name(&"x".repeat(100)).chars().count(), 28);
+        assert_eq!(reported_identity_label("Evil\r\nName").matches('\n').count(), 0);
+    }
+
+    #[test]
+    fn profile_falls_back_to_conservative_observe() {
+        assert_eq!(effective_profile_from(None), "observe");
+        assert_eq!(effective_profile_from(Some("")), "observe");
+        assert_eq!(effective_profile_from(Some("   ")), "observe");
+        assert_eq!(effective_profile_from(Some("bogus-profile")), "observe");
+        assert_eq!(effective_profile_from(Some("trusted")), "observe");
+        assert_eq!(effective_profile_from(Some("  OBSERVE ")), "observe");
+        assert_eq!(effective_profile_from(Some("Supervised")), "supervised");
+        assert_eq!(effective_profile_from(Some("autonomous")), "autonomous");
+    }
+
+    #[test]
+    fn action_log_redacts_values_and_keeps_safe_shapes() {
+        let redacted = redact_action_text("Type \"hunter2\" into the password field");
+        assert_eq!(redacted, "Sensitive input redacted");
+        assert!(!redacted.contains("hunter2"));
+
+        assert_eq!(
+            redact_action_text("uia.setValue(\"Password\", \"s3cret\")"),
+            "Sensitive input redacted"
+        );
+        assert_eq!(
+            redact_action_text("password=hunter2"),
+            "Sensitive input redacted"
+        );
+        assert_eq!(
+            redact_action_text("Clipboard content: secret"),
+            "Sensitive input redacted"
+        );
+        assert_eq!(
+            redact_action_text("Type\nsecret\t5 chars"),
+            "Sensitive input redacted"
+        );
+        assert!(!redact_action_text("Type hunter2 5 chars").contains("hunter2"));
+
+        assert_eq!(redact_action_text("Type 12 chars"), "Type 12 chars");
+        assert_eq!(
+            redact_action_text("UIA type 7 chars into \"Password\""),
+            "UIA type 7 chars into \"Password\""
+        );
+        assert_eq!(
+            redact_action_text("Clipboard read 100 chars"),
+            "Clipboard read 100 chars"
+        );
+        assert_eq!(redact_action_text("Click \"Save\""), "Click \"Save\"");
+        assert_eq!(redact_action_text("Launch notepad"), "Launch notepad");
+    }
+
+    #[test]
+    fn status_classification_and_button_states() {
+        assert_eq!(
+            classify_status("paused", false),
+            ControlStatusClass::Paused
+        );
+        assert_eq!(
+            classify_status("User takeover: waiting for continue", false),
+            ControlStatusClass::Paused
+        );
+        assert_eq!(
+            classify_status("emergency_stop", false),
+            ControlStatusClass::Emergency
+        );
+        assert_eq!(
+            classify_status("stopped awaiting manual reactivate", false),
+            ControlStatusClass::Emergency
+        );
+        // Cancellation always maps to emergency even if status text is stale.
+        assert_eq!(
+            classify_status("running", true),
+            ControlStatusClass::Emergency
+        );
+        assert_eq!(
+            classify_status("running", false),
+            ControlStatusClass::Running
+        );
+        assert_eq!(
+            classify_status("something-new", false),
+            ControlStatusClass::Unknown
+        );
+
+        let paused = control_button_states(ControlStatusClass::Paused);
+        assert_eq!(paused, [false, true, true, false]);
+        let emergency = control_button_states(ControlStatusClass::Emergency);
+        assert_eq!(emergency, [false, false, true, true]);
+        assert!(emergency[2], "emergency stop must always stay enabled");
+        let running = control_button_states(ControlStatusClass::Running);
+        assert!(running[0] && running[2] && !running[1] && !running[3]);
+        assert_eq!(
+            control_button_states(ControlStatusClass::Unknown),
+            [true, true, true, true]
+        );
+    }
+
+    #[test]
+    fn status_display_keeps_emergency_guidance() {
+        let emergency = status_display_text("emergency", ControlStatusClass::Emergency);
+        assert!(emergency.contains("EMERGENCY STOP"));
+        assert!(emergency.contains("Reactivate manually"));
+        let paused = status_display_text("paused by user", ControlStatusClass::Paused);
+        assert!(paused.contains("PAUSED"));
+        assert!(paused.contains("Continue"));
+        let long = status_display_text(&"x".repeat(300), ControlStatusClass::Running);
+        assert!(long.chars().count() <= 88);
+        assert!(!long.contains('\n'));
+    }
+
+    #[test]
+    fn control_layout_stays_inside_panel() {
+        for scale in [0.5f32, 1.0, 1.25, 1.5, 2.0, 2.5, 4.0] {
+            let layout = control_layout(scale);
+            assert!(layout.width > 0 && layout.height > 0);
+            assert!(layout.pad > 0);
+            assert!(layout.client_y < layout.status_y);
+            assert!(layout.status_y < layout.meta_y);
+            assert!(layout.meta_y < layout.buttons_y);
+            assert!(layout.buttons_y + layout.button_h <= layout.height);
+            for i in 0..4 {
+                assert!(layout.button_w[i] > 0);
+                assert!(layout.button_x[i] >= layout.pad);
+                assert!(
+                    layout.button_x[i] + layout.button_w[i]
+                        <= layout.width - layout.pad
+                );
+                if i > 0 {
+                    assert!(
+                        layout.button_x[i - 1] + layout.button_w[i - 1]
+                            < layout.button_x[i]
+                    );
+                }
+            }
+        }
+        let center = control_layout(1.0);
+        assert_eq!(center.width, 600);
+    }
+
+    #[test]
+    fn panel_position_is_clamped_to_work_area() {
+        let (x, y) = panel_position(0, 0, 1920, 1040, 600, 128, 12);
+        assert_eq!((x, y), (1308, 900));
+        let (x, y) = panel_position(-1920, 0, 1920, 1040, 600, 128, 12);
+        assert_eq!((x, y), (-612, 900));
+        // Tiny work area: top-left margin wins instead of producing negative offsets.
+        let (x, y) = panel_position(0, 0, 300, 100, 600, 128, 12);
+        assert_eq!((x, y), (12, 12));
+    }
+
+    #[test]
+    fn one_line_sanitizer_collapses_and_truncates() {
+        assert_eq!(sanitize_one_line("  a \n\t b  ", 20), "a b");
+        let long = sanitize_one_line(&"abcdef".repeat(10), 10);
+        assert_eq!(long.chars().count(), 10);
+        assert!(long.ends_with('…'));
+        assert_eq!(truncate_chars("short", 10), "short");
+        assert_eq!(truncate_chars("abcdef", 4), "abc…");
     }
 }

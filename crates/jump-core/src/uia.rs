@@ -30,6 +30,10 @@ use crate::types::{Rect, UiaFilter, contains_ci};
 const MAX_SCAN: usize = 300;
 /// Cap on candidate elements collected before deduplicating/filtering.
 const MAX_RAW: usize = 420;
+/// Hard cap on raw nodes inspected while walking a window tree.
+const MAX_NODES_VISITED: usize = 2_000;
+/// Maximum stored length for a raw control value before output truncation.
+const MAX_RAW_VALUE_CHARS: usize = 4_096;
 /// Maximum age of the cached snapshot used by `element_info` (ids are refreshed with `tree`).
 const SNAPSHOT_TTL: Duration = Duration::from_secs(30);
 
@@ -47,6 +51,10 @@ pub struct UiaElement {
     pub rect: Rect,
     pub enabled: bool,
     pub focused: bool,
+    /// True when the control is a password/secret field. Not serialized; callers use it to
+    /// avoid echoing values back to scripts or clients.
+    #[serde(skip)]
+    pub protected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -58,7 +66,9 @@ pub enum InvokeOutcome {
 #[derive(Debug, Clone)]
 pub enum SetValueOutcome {
     Set { name: String, value: String },
-    FallbackKeys { name: String, rect: Rect },
+    /// ValuePattern was unavailable; the caller may type into the field via keyboard. `protected`
+    /// tells the caller not to echo the value back in the response.
+    FallbackKeys { name: String, rect: Rect, protected: bool },
 }
 
 fn hwnd_from_id(id: i64) -> HWND {
@@ -151,7 +161,48 @@ fn is_chrome(name: &str) -> bool {
     )
 }
 
+fn check_cancelled() -> Result<()> {
+    if crate::control::cancelled() {
+        return Err(JumError::msg("UIA operation cancelled"));
+    }
+    Ok(())
+}
+
+/// Names that commonly identify secret-bearing fields even when the app forgets `IsPassword`.
+fn is_sensitive_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("contraseña")
+        || lower.contains("contrasena")
+        || lower.contains("passphrase")
+        || lower.contains("apikey")
+        || lower.contains("api key")
+    {
+        return true;
+    }
+    let normalized: String = lower
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    normalized.split_whitespace().any(|word| {
+        matches!(
+            word,
+            "pwd" | "pin" | "passcode" | "secret" | "token" | "cvv" | "cvc" | "ssn"
+        )
+    })
+}
+
+fn element_is_protected(el: &IUIAutomationElement) -> bool {
+    unsafe {
+        el.CurrentIsPassword()
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+    }
+}
+
 fn with_uia<T>(f: impl FnOnce(&IUIAutomation) -> Result<T>) -> Result<T> {
+    check_cancelled()?;
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let initialized = hr.is_ok();
@@ -176,6 +227,7 @@ struct RawEl {
     rect: Rect,
     enabled: bool,
     focused: bool,
+    protected: bool,
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -187,6 +239,13 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect()
+}
+
 /// Walks the window's control view, deduplicates mirror controls, and returns the
 /// candidates (COM element + raw data) up to `MAX_RAW`.
 fn collect_entries(
@@ -194,6 +253,7 @@ fn collect_entries(
     hwnd_id: i64,
     include_text: bool,
 ) -> Result<Vec<(IUIAutomationElement, RawEl)>> {
+    check_cancelled()?;
     unsafe {
         let root = automation
             .ElementFromHandle(hwnd_from_id(hwnd_id))
@@ -204,13 +264,17 @@ fn collect_entries(
         let array = root
             .FindAll(TreeScope_Descendants, &condition)
             .ctx("UIA FindAll")?;
-        let total = array.Length().unwrap_or(0);
+        let total = array.Length().unwrap_or(0).max(0) as usize;
+        let total = total.min(MAX_NODES_VISITED);
         let mut out: Vec<(IUIAutomationElement, RawEl)> = Vec::new();
         for i in 0..total {
+            if i % 64 == 0 {
+                check_cancelled()?;
+            }
             if out.len() >= MAX_RAW {
                 break;
             }
-            let Ok(el) = array.GetElement(i) else {
+            let Ok(el) = array.GetElement(i as i32) else {
                 continue;
             };
             let ct = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
@@ -260,11 +324,12 @@ fn collect_entries(
                 // Unnamed buttons/etc. are not reliably actionable; edits may lack a name.
                 continue;
             }
-            let value = if matches!(ct, 50004 | 50003 | 50016 | 50015) {
+            let protected = element_is_protected(&el) || is_sensitive_name(&name);
+            let value = if !protected && matches!(ct, 50004 | 50003 | 50016 | 50015) {
                 el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .ok()
                     .and_then(|vp| vp.CurrentValue().ok())
-                    .map(|b| b.display().to_string())
+                    .map(|b| clip_chars(&b.display().to_string(), MAX_RAW_VALUE_CHARS))
                     .filter(|s| !s.is_empty())
             } else {
                 None
@@ -281,6 +346,7 @@ fn collect_entries(
                 rect,
                 enabled,
                 focused,
+                protected,
             };
 
             // Dedupe: WinForms often exposes the same control twice (outer/inner) with the
@@ -293,7 +359,10 @@ fn collect_entries(
                 if prev.name.is_empty() && !raw.name.is_empty() {
                     prev.name = raw.name;
                 }
-                if prev.value.is_none() {
+                prev.protected |= raw.protected;
+                if prev.protected {
+                    prev.value = None;
+                } else if prev.value.is_none() {
                     prev.value = raw.value;
                 }
                 prev.focused |= raw.focused;
@@ -306,7 +375,23 @@ fn collect_entries(
     }
 }
 
+fn filter_probes_value(filter: &UiaFilter) -> bool {
+    filter.equals.is_some()
+        || filter
+            .value
+            .as_deref()
+            .is_some_and(|pattern| !pattern.is_empty())
+        || filter
+            .contains
+            .as_deref()
+            .is_some_and(|pattern| !pattern.is_empty())
+}
+
 fn matches_filter(raw: &RawEl, filter: &UiaFilter) -> bool {
+    if raw.protected && filter_probes_value(filter) {
+        // Never let value filters or equality probes reveal protected field contents.
+        return false;
+    }
     if let Some(role) = &filter.role {
         if !role.contains_ci(role_name(raw.ct)) {
             return false;
@@ -370,6 +455,7 @@ fn filter_entries(
                 rect: raw.rect,
                 enabled: raw.enabled,
                 focused: raw.focused,
+                protected: raw.protected,
             },
         ));
         if out.len() >= max_elements {
@@ -424,6 +510,12 @@ fn load_snapshot(hwnd_id: i64) -> Option<(UiaFilter, Vec<UiaElement>)> {
     } else {
         None
     }
+}
+
+/// Drops the cached UIA snapshot (intended for batch finalization).
+pub fn clear_cache() {
+    let mut guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
 }
 
 fn default_filter() -> UiaFilter {
@@ -495,6 +587,7 @@ fn find_target_com(
 
 /// Tries InvokePattern; if unsupported, returns the rect for a mouse click.
 pub fn invoke(hwnd_id: i64, id: usize) -> Result<InvokeOutcome> {
+    check_cancelled()?;
     with_uia(|automation| {
         let (el, info) = find_target_com(automation, hwnd_id, id)?;
         let pattern =
@@ -512,9 +605,12 @@ pub fn invoke(hwnd_id: i64, id: usize) -> Result<InvokeOutcome> {
 }
 
 /// Tries ValuePattern.SetValue; if unsupported, returns the rect for keyboard typing.
+/// Writes are always attempted, but responses never echo values for protected fields.
 pub fn set_value(hwnd_id: i64, id: usize, value: &str) -> Result<SetValueOutcome> {
+    check_cancelled()?;
     with_uia(|automation| {
         let (el, info) = find_target_com(automation, hwnd_id, id)?;
+        let protected = element_is_protected(&el) || is_sensitive_name(&info.name);
         let pattern =
             unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) };
         if let Ok(vp) = pattern {
@@ -522,13 +618,18 @@ pub fn set_value(hwnd_id: i64, id: usize, value: &str) -> Result<SetValueOutcome
             if unsafe { vp.SetValue(&bstr) }.is_ok() {
                 return Ok(SetValueOutcome::Set {
                     name: info.name,
-                    value: value.to_string(),
+                    value: if protected {
+                        String::new()
+                    } else {
+                        value.to_string()
+                    },
                 });
             }
         }
         Ok(SetValueOutcome::FallbackKeys {
             name: info.name,
             rect: info.rect,
+            protected,
         })
     })
 }
@@ -554,6 +655,7 @@ fn is_field_role(role: &str) -> bool {
 /// (same row to the right, below aligned, or same row to the left). Updates the
 /// snapshot so the returned id works with `setValue`/`click`.
 pub fn find_labeled_field(hwnd_id: i64, label: &str) -> Result<Option<(UiaElement, UiaElement)>> {
+    check_cancelled()?;
     let needle = norm_label(label);
     if needle.is_empty() {
         return Err(JumError::invalid("uia.fill: empty label"));
@@ -638,4 +740,104 @@ fn best_field_for<'a>(els: &'a [UiaElement], lab: &UiaElement) -> Option<(u8, &'
         }
     }
     best.map(|(cat, _, idx)| (cat, &els[idx]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(protected: bool, value: Option<&str>) -> RawEl {
+        RawEl {
+            ct: 50004,
+            name: "Password".to_string(),
+            value: value.map(str::to_string),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 20,
+            },
+            enabled: true,
+            focused: false,
+            protected,
+        }
+    }
+
+    #[test]
+    fn sensitive_names_are_detected_without_matching_ordinary_words() {
+        assert!(is_sensitive_name("Password"));
+        assert!(is_sensitive_name("Contraseña"));
+        assert!(is_sensitive_name("API Key"));
+        assert!(is_sensitive_name("PIN code"));
+        assert!(is_sensitive_name("Access token"));
+        assert!(!is_sensitive_name("Typing area"));
+        assert!(!is_sensitive_name("Shipping address"));
+        assert!(!is_sensitive_name("Username"));
+    }
+
+    #[test]
+    fn value_filters_never_match_protected_fields() {
+        let field = raw(true, None);
+        let filter = UiaFilter {
+            equals: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(!matches_filter(&field, &filter));
+        let filter = UiaFilter {
+            contains: Some("secret".to_string()),
+            ..Default::default()
+        };
+        assert!(!matches_filter(&field, &filter));
+        let filter = UiaFilter {
+            value: Some("secret".to_string()),
+            ..Default::default()
+        };
+        assert!(!matches_filter(&field, &filter));
+    }
+
+    #[test]
+    fn non_value_filters_still_find_protected_fields() {
+        let field = raw(true, None);
+        let filter = UiaFilter {
+            name: Some("pass".to_string()),
+            role: Some(crate::types::StringList::One("edit".to_string())),
+            ..Default::default()
+        };
+        assert!(matches_filter(&field, &filter));
+        assert!(!filter_probes_value(&filter));
+    }
+
+    #[test]
+    fn protected_fields_never_expose_values_and_truncation_is_bounded() {
+        let field = raw(true, None);
+        assert_eq!(field.value, None);
+        assert!(filter_probes_value(&UiaFilter {
+            equals: Some("x".to_string()),
+            ..Default::default()
+        }));
+        assert_eq!(truncate_chars("abcdef", 3), "abc…");
+        assert_eq!(clip_chars("abcdef", 3), "abc");
+
+        // The protection flag is internal: serialized responses never contain it or a value.
+        let el = UiaElement {
+            id: 1,
+            role: "edit".to_string(),
+            name: "Password".to_string(),
+            value: None,
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 20,
+            },
+            enabled: true,
+            focused: false,
+            protected: true,
+        };
+        let json = serde_json::to_string(&el).expect("serialize element");
+        assert!(!json.contains("secret"));
+        assert!(!json.contains("protected"));
+        assert!(!json.contains("\"value\""));
+        assert!(json.contains("\"name\":\"Password\""));
+    }
 }

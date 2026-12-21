@@ -41,18 +41,73 @@ pub struct RawFrame {
     pub bgra: Vec<u8>,
 }
 
-/// Captures a physical screen region using GDI BitBlt (with optional cursor compositing).
-pub fn capture_gdi(region: Rect, include_cursor: bool) -> Result<RawFrame> {
+/// Maximum width or height accepted for a captured/encoded image.
+pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
+/// Maximum total pixels accepted for a captured/encoded image.
+pub const MAX_IMAGE_PIXELS: u64 = 33_554_432;
+/// Maximum BGRA buffer size accepted for a single raw frame.
+pub const MAX_FRAME_BYTES: usize = 192 * 1024 * 1024;
+
+fn check_cancelled() -> Result<()> {
+    if crate::control::cancelled() {
+        return Err(JumError::msg("capture operation cancelled"));
+    }
+    Ok(())
+}
+
+/// Validates image dimensions and returns the exact BGRA byte length for the frame.
+pub fn validate_dimensions(width: u32, height: u32) -> Result<usize> {
+    if width == 0 || height == 0 {
+        return Err(JumError::invalid(format!(
+            "invalid image dimensions {width}x{height}: width and height must be positive"
+        )));
+    }
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err(JumError::invalid(format!(
+            "image dimensions {width}x{height} exceed the {MAX_IMAGE_DIMENSION} pixel dimension limit"
+        )));
+    }
+    let pixels = (width as u64)
+        .checked_mul(height as u64)
+        .ok_or_else(|| JumError::invalid("image dimensions overflow the pixel counter"))?;
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(JumError::invalid(format!(
+            "image dimensions {width}x{height} exceed the {MAX_IMAGE_PIXELS} pixel limit"
+        )));
+    }
+    let bytes = pixels
+        .checked_mul(4)
+        .and_then(|b| usize::try_from(b).ok())
+        .ok_or_else(|| JumError::invalid("image byte size overflow"))?;
+    if bytes > MAX_FRAME_BYTES {
+        return Err(JumError::invalid(format!(
+            "image dimensions {width}x{height} exceed the {MAX_FRAME_BYTES} byte frame limit"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Validates a capture rectangle before any native allocation.
+pub fn validate_region(region: Rect) -> Result<()> {
     if region.width <= 0 || region.height <= 0 {
         return Err(JumError::invalid(format!(
             "invalid capture region {}x{}",
             region.width, region.height
         )));
     }
+    validate_dimensions(region.width as u32, region.height as u32).map(|_| ())
+}
+
+/// Captures a physical screen region using GDI BitBlt (with optional cursor compositing).
+pub fn capture_gdi(region: Rect, include_cursor: bool) -> Result<RawFrame> {
+    check_cancelled()?;
+    let buf_len = validate_dimensions(
+        u32::try_from(region.width).map_err(|_| JumError::invalid("invalid capture width"))?,
+        u32::try_from(region.height).map_err(|_| JumError::invalid("invalid capture height"))?,
+    )?;
     let w = region.width;
     let h = region.height;
-    let stride = (w as usize) * 4;
-    let mut buf = vec![0u8; stride * (h as usize)];
+    let mut buf = vec![0u8; buf_len];
 
     unsafe {
         let screen_dc = GetDC(None);
@@ -225,6 +280,8 @@ fn capture_mode() -> CaptureMode {
 /// Captures a region using DXGI Desktop Duplication if available (and `JUMP_CAPTURE` does not
 /// force `gdi`); if it fails in auto mode, falls back to GDI BitBlt. Returns the frame and backend.
 pub fn capture_frame(region: Rect, include_cursor: bool) -> Result<(RawFrame, &'static str)> {
+    check_cancelled()?;
+    validate_region(region)?;
     match capture_mode() {
         CaptureMode::Gdi => Ok((capture_gdi(region, include_cursor)?, "gdi")),
         CaptureMode::Dxgi => match dxgi_capture(region, include_cursor) {
@@ -233,8 +290,24 @@ pub fn capture_frame(region: Rect, include_cursor: bool) -> Result<(RawFrame, &'
         },
         CaptureMode::Auto => match dxgi_capture(region, include_cursor) {
             Ok(frame) => Ok((frame, "dxgi")),
-            Err(_) => Ok((capture_gdi(region, include_cursor)?, "gdi")),
+            Err(_) => {
+                check_cancelled()?;
+                Ok((capture_gdi(region, include_cursor)?, "gdi"))
+            }
         },
+    }
+}
+
+/// Releases cached DXGI monitor frames and invalidates their cache flags.
+/// The next capture re-seeds from a fresh DXGI frame or GDI if none has arrived yet.
+pub fn release_cached_frames() {
+    let Some(mutex) = DXGI_STATE.get() else {
+        return;
+    };
+    let mut st = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    for out in &mut st.outputs {
+        out.cached = Vec::new();
+        out.valid = false;
     }
 }
 
@@ -324,7 +397,17 @@ fn create_dxgi_state(
             let ddesc = dupl.GetDesc();
             let w = ddesc.ModeDesc.Width;
             let h = ddesc.ModeDesc.Height;
-            if w == 0 || h == 0 {
+            let Ok(cache_bytes) = validate_dimensions(w, h) else {
+                continue;
+            };
+            let r = desc.DesktopCoordinates;
+            let Some(rect_w) = r.right.checked_sub(r.left) else {
+                continue;
+            };
+            let Some(rect_h) = r.bottom.checked_sub(r.top) else {
+                continue;
+            };
+            if rect_w <= 0 || rect_h <= 0 {
                 continue;
             }
             let tdesc = D3D11_TEXTURE2D_DESC {
@@ -349,19 +432,18 @@ fn create_dxgi_state(
             let Some(staging) = staging else {
                 continue;
             };
-            let r = desc.DesktopCoordinates;
             outputs.push(DxgiOutput {
                 rect: Rect {
                     x: r.left,
                     y: r.top,
-                    width: r.right - r.left,
-                    height: r.bottom - r.top,
+                    width: rect_w,
+                    height: rect_h,
                 },
                 width: w,
                 height: h,
                 dupl,
                 staging,
-                cached: vec![0u8; (w as usize) * (h as usize) * 4],
+                cached: vec![0u8; cache_bytes],
                 valid: false,
             });
         }
@@ -373,9 +455,10 @@ fn create_dxgi_state(
 }
 
 fn dxgi_capture(region: Rect, include_cursor: bool) -> std::result::Result<RawFrame, String> {
-    if region.width <= 0 || region.height <= 0 {
-        return Err(format!("invalid capture region {}x{}", region.width, region.height));
+    if crate::control::cancelled() {
+        return Err("capture cancelled".to_string());
     }
+    validate_region(region).map_err(|e| e.to_string())?;
     let mutex = DXGI_STATE.get_or_init(|| {
         Mutex::new(DxgiState {
             device: None,
@@ -419,11 +502,17 @@ fn dxgi_capture(region: Rect, include_cursor: bool) -> std::result::Result<RawFr
         refresh_output(&ctx, out)
     };
     if let Err(e) = refresh {
+        if crate::control::cancelled() {
+            return Err("capture cancelled".to_string());
+        }
         // ACCESS_LOST / resolution change / lock: reinitialize on the next call.
         st.device = None;
         st.context = None;
         st.outputs.clear();
         return Err(e);
+    }
+    if crate::control::cancelled() {
+        return Err("capture cancelled".to_string());
     }
     let out = &mut st.outputs[out_idx];
     if !out.valid {
@@ -431,15 +520,15 @@ fn dxgi_capture(region: Rect, include_cursor: bool) -> std::result::Result<RawFr
         // with a single full-monitor GDI capture. Subsequent DXGI frames replace it.
         let full = capture_gdi(out.rect, false)
             .map_err(|e| format!("DXGI seed via GDI failed: {e}"))?;
-        let expected = out.width as usize * out.height as usize * 4;
-        if full.bgra.len() != expected || out.cached.len() != expected {
+        let expected = validate_dimensions(out.width, out.height)
+            .map_err(|e| format!("invalid DXGI output dimensions: {e}"))?;
+        if full.bgra.len() != expected {
             return Err(format!(
-                "DXGI seed size mismatch: cached={} gdi={} expected={expected}",
-                out.cached.len(),
+                "DXGI seed size mismatch: gdi={} expected={expected}",
                 full.bgra.len()
             ));
         }
-        out.cached.copy_from_slice(&full.bgra);
+        out.cached = full.bgra;
         out.valid = true;
     }
     let ox = (region.x - out.rect.x) as usize;
@@ -473,6 +562,9 @@ fn refresh_output(
     ctx: &ID3D11DeviceContext,
     out: &mut DxgiOutput,
 ) -> std::result::Result<(), String> {
+    if crate::control::cancelled() {
+        return Err("capture cancelled".to_string());
+    }
     unsafe {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
@@ -481,13 +573,14 @@ fn refresh_output(
             Ok(()) => acquired = true,
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                 // First frame after creating the duplication: wait briefly once.
-                if !out.valid
-                    && out
+                if !out.valid && !crate::control::cancelled() {
+                    if out
                         .dupl
                         .AcquireNextFrame(25, &mut info, &mut resource)
                         .is_ok()
-                {
-                    acquired = true;
+                    {
+                        acquired = true;
+                    }
                 }
             }
             Err(e) => return Err(format!("AcquireNextFrame: {e}")),
@@ -534,13 +627,23 @@ fn refresh_output(
                 .map_err(|e| format!("Map staging texture: {e}"))?;
             let map_res = (|| -> std::result::Result<(), String> {
                 let pitch = mapped.RowPitch as usize;
-                let row_bytes = out.width as usize * 4;
+                let row_bytes = (out.width as usize)
+                    .checked_mul(4)
+                    .ok_or_else(|| "staging row size overflow".to_string())?;
+                let total_bytes = row_bytes
+                    .checked_mul(out.height as usize)
+                    .ok_or_else(|| "staging frame size overflow".to_string())?;
                 let p = mapped.pData as *const u8;
                 if p.is_null() {
                     return Err("mapped staging pointer is null".to_string());
                 }
                 if pitch < row_bytes {
                     return Err(format!("unexpected staging RowPitch {pitch} < {row_bytes}"));
+                }
+                if out.cached.len() != total_bytes {
+                    // Cache was released by finish_batch or initialized lazily; restore the
+                    // exact invariant before copying the fresh frame.
+                    out.cached = vec![0u8; total_bytes];
                 }
                 for y in 0..out.height as usize {
                     let src_row = std::slice::from_raw_parts(p.add(y * pitch), row_bytes);
@@ -745,5 +848,46 @@ fn composite_cursor(bgra: &mut [u8], width: i32, _height: i32, region: Rect) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dimensions_are_validated_against_limits() {
+        assert_eq!(validate_dimensions(16, 16).expect("small frame"), 16 * 16 * 4);
+        assert!(validate_dimensions(0, 10).is_err());
+        assert!(validate_dimensions(10, 0).is_err());
+        assert!(validate_dimensions(MAX_IMAGE_DIMENSION + 1, 1).is_err());
+        assert!(validate_dimensions(1, MAX_IMAGE_DIMENSION + 1).is_err());
+        assert!(validate_dimensions(u32::MAX, u32::MAX).is_err());
+        assert!(validate_dimensions(10_000, 10_000).is_err());
+    }
+
+    #[test]
+    fn regions_reject_non_positive_or_oversized_rects() {
+        let ok = Rect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 32,
+        };
+        assert!(validate_region(ok).is_ok());
+        assert!(validate_region(Rect { width: 0, ..ok }).is_err());
+        assert!(validate_region(Rect { height: -2, ..ok }).is_err());
+        assert!(validate_region(Rect {
+            x: 0,
+            y: 0,
+            width: 20_000,
+            height: 10
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn releasing_uninitialized_cache_is_safe() {
+        release_cached_frames();
     }
 }

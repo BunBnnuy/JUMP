@@ -268,6 +268,10 @@ pub fn find_window(selector: &WindowSelector) -> Result<WindowInfo> {
         .ok_or_else(|| JumError::NotFound(format!("window matching {}", selector.describe())))
 }
 
+fn stop_requested(stop: Option<&dyn Fn() -> bool>) -> bool {
+    stop.map(|f| f()).unwrap_or(false) || crate::control::cancelled()
+}
+
 pub fn wait_for_window(
     selector: &WindowSelector,
     timeout_ms: u64,
@@ -278,6 +282,9 @@ pub fn wait_for_window(
     let timeout = Duration::from_millis(timeout_ms.max(1));
     let poll = Duration::from_millis(poll_ms.clamp(15, 1_000));
     loop {
+        if stop_requested(stop) {
+            return Err(JumError::msg("interrupted while waiting for window"));
+        }
         if let Some(w) = list_windows()?.into_iter().find(|w| selector.matches(w)) {
             return Ok(WaitWindowResult {
                 found: Some(w),
@@ -290,11 +297,16 @@ pub fn wait_for_window(
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             });
         }
-        if stop.map(|f| f()).unwrap_or(false) {
-            return Err(JumError::msg("interrupted while waiting for window"));
-        }
         let remaining = timeout.saturating_sub(start.elapsed());
-        thread::sleep(poll.min(remaining.max(Duration::from_millis(1))));
+        let mut left = poll.min(remaining.max(Duration::from_millis(1)));
+        while !left.is_zero() {
+            if stop_requested(stop) {
+                return Err(JumError::msg("interrupted while waiting for window"));
+            }
+            let chunk = left.min(Duration::from_millis(50));
+            thread::sleep(chunk);
+            left = left.saturating_sub(chunk);
+        }
     }
 }
 
@@ -384,6 +396,9 @@ pub fn focus_window(selector: &WindowSelector) -> Result<WindowInfo> {
 
 /// Launches an executable, shortcut, URL, or `shell:AppsFolder\...` via ShellExecuteEx.
 pub fn shell_execute(target: &str, args: Option<&str>, cwd: Option<&str>) -> Result<Option<u32>> {
+    if crate::control::cancelled() {
+        return Err(JumError::msg("interrupted before launching"));
+    }
     // UWP/MSIX apps are launched with explorer.exe + shell:AppsFolder\<AUMID>.
     let owned;
     let (target, args) = if target.to_lowercase().starts_with("shell:") {
@@ -421,4 +436,21 @@ pub fn shell_execute(target: &str, args: Option<&str>, cwd: Option<&str>) -> Res
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_callback_short_circuits_before_global_cancel() {
+        let stop = || true;
+        assert!(stop_requested(Some(&stop)));
+    }
+
+    #[test]
+    fn hwnd_id_roundtrip_is_lossless() {
+        let id = 0x1234_5678_i64;
+        assert_eq!(hwnd_to_id(hwnd_from_id(id)), id);
+    }
 }

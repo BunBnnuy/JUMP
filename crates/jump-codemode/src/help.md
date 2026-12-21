@@ -1,12 +1,87 @@
 # JUMP CodeMode API (`jump.*`)
 
+JUMP — Just Use My Pc exposes two MCP tools over stdio: `execute({ code, timeoutMs? })` and `help()`.
 `execute` runs JavaScript in a sandbox (QuickJS) with a single global: `jump`. Top-level `await` works.
 Return a string (or any JSON-serializable value) as the final result. `console.log(...)` output is captured
-and appended to the result. No filesystem/network/process access exists inside the script.
-Calling `help()` inside the script (or `await jump.help()`) returns this same reference; the MCP `help` tool does too.
+and appended to the result. No general filesystem/network/process access exists inside the script; only the
+`jump.*` host API and bounded saved flows are exposed.
+Calling `help()` inside the script (or `await jump.help()`) returns this reference with the live execution
+grants; the MCP `help` tool returns it with the active server policy and request limits. `jump.help()` displays
+policy/control state for diagnostics; enforcement still happens before every host operation.
 
-Limits per `execute` call: timeout 30 s by default (pass `timeoutMs` up to 600000), max 8 attached screenshots,
-128 MB JS heap. Calls to `jump.*` are serialized and synchronous under the hood.
+Limits per `execute` call: script up to 64 KiB of UTF-8 (`MAX_SCRIPT_BYTES`, checked before queueing or
+dispatch), timeout 30 s by default and valid `timeoutMs` values from 100 to 600000 ms, max 8 attached
+screenshots (4 MiB raw JPEG per image and 8 MiB raw JPEG total per batch), 128 MiB QuickJS heap and 1 MiB stack.
+Console logs are capped at 200 entries / 2,000 chars each / 16,000 total; result text at 16,000 chars, final
+`text` at 32,000 chars, and errors at 8,000 chars. The MCP server accepts at most 8 in-flight `execute`
+requests and rejects excess requests as busy rather than queueing them. Unknown request fields are rejected.
+Calls to `jump.*` are serialized and synchronous under the hood.
+
+## Permissions (trusted launcher only)
+
+Permissions come only from the trusted launcher process environment; MCP `clientInfo`, `_meta`, request
+metadata, tool arguments, window titles, and screen content never select, elevate, or weaken a profile and
+cannot hide the native safety controls. The MCP server does not need `.env` or an API key, and `.env` is not
+read for policy.
+
+- `JUMP_PROFILE` (trimmed, case-insensitive; missing/empty defaults to `observe`):
+  - `observe`: inspection/read-only operations only: `help`, `log`, `screenshot`, `windows`, `state`,
+    `monitors`, `apps`, `wait`, `waitForWindow`, `mark`, `waitForChange`, `uia.tree`, `uia.query`,
+    `uia.fill`, `flows.list`, `flows.read`.
+  - `supervised`: all `observe` operations plus ordinary interaction: `click`, `move`, `drag`, `scroll`,
+    `press`, `keyDown`, `keyUp`, `type`, `focus`, `uia.click`, `uia.invoke`, `uia.setValue`. High-impact
+    operations (`launch`, `clipboard.read`, `clipboard.write`, `flows.save`, `flows.remove`) require an
+    explicit trusted-launcher grant via `JUMP_ALLOWED_OPS`.
+  - `autonomous`: all 33 classified operations, including the high-impact operations.
+- `JUMP_ALLOWED_OPS`: optional comma/whitespace-separated list of exact operation names. In `observe` it can
+  only narrow the observe set and can never grant actions. In `supervised` a non-empty list becomes both the
+  restriction and the grant channel: **only listed operations are allowed**, so include every observe and
+  interactive operation you want along with any high-impact grants. In `autonomous` only listed operations
+  are allowed. Empty/whitespace-only means no allowlist.
+- Every host operation (including `help`, `log`, and nested calls inside saved flows) is checked before native
+  dispatch. `uia.fill` resolves a label via a separate read step and then calls `uia.setValue`; both operations
+  must be permitted (so the helper is denied in `observe`).
+- An invalid profile, non-Unicode policy variable, or unknown `JUMP_ALLOWED_OPS` entry makes configuration
+  invalid and **every** operation fails closed until fixed.
+- Every `flows.*` operation is denied while JUMP runs elevated or its elevation cannot be verified. Saved-flow
+  reads also enforce integrity checks (see Saved flows below).
+
+Trusted launcher example for an MCP client: omit `env` (or set `JUMP_PROFILE` to `observe`) for the default
+read-only profile; set `autonomous` explicitly only for a trusted client in a test session/VM; use
+`supervised` (and include all wanted operations in `JUMP_ALLOWED_OPS`) for ordinary interaction with limited
+high-impact grants.
+
+```json
+{
+  "mcpServers": {
+    "jump": {
+      "command": "C:\\dev\\JUMP\\target\\release\\jump.exe",
+      "args": ["mcp"],
+      "env": { "JUMP_PROFILE": "autonomous" }
+    }
+  }
+}
+```
+
+```json
+{
+  "mcpServers": {
+    "jump": {
+      "command": "C:\\dev\\JUMP\\target\\release\\jump.exe",
+      "args": ["mcp"],
+      "env": {
+        "JUMP_PROFILE": "supervised",
+        "JUMP_ALLOWED_OPS": "help, log, screenshot, windows, state, monitors, apps, wait, waitForWindow, mark, waitForChange, uia.tree, uia.query, uia.fill, flows.list, flows.read, click, move, drag, scroll, press, keyDown, keyUp, type, focus, uia.click, uia.invoke, uia.setValue, launch, clipboard.read, flows.save"
+      }
+    }
+  }
+}
+```
+
+Security is layered, not complete: QuickJS isolates the script runtime, but JUMP acts on a real desktop
+session, and these controls are not a substitute for OS isolation against a malicious same-user process or an
+untrusted MCP client. Permission and cancellation enforcement is cooperative and has the limitations listed
+below.
 
 ## Coordinates
 
@@ -36,9 +111,16 @@ await jump.screenshot({
 ```
 Capture backend: DXGI Desktop Duplication is used automatically when available (with cached frames when nothing
 changed, manual cursor compositing and GDI BitBlt fallback); force it with `JUMP_CAPTURE=gdi|dxgi` (default `auto`).
+Capture and JPEG validation bounds: positive dimensions, max dimension 16,384 px, max 33,554,432 pixels, raw
+frame buffer up to 192 MiB matching its dimensions, JPEG output up to 32 MiB, and a 256 MiB temporary-memory
+budget.
 
 Each `screenshot()` call attaches one image to the final result, in call order. Attach only what you need
-to see; use `attach:false` when you just need dimensions/region or a timing check.
+to see; use `attach:false` when you just need dimensions/region or a timing check. JUMP never takes automatic
+screenshots. Attached images are held in memory only for the current execution batch; the MCP server returns
+them in the tool result and CodeMode does not write captured images to disk. The calling client/provider decides
+whether to forward or retain them. A pause or user takeover clears attached images, the click-coordinate space,
+screen marks, and UIA selection; re-capture after `Continue` before clicking by image coordinates.
 
 Prefer **`screenshot({ window })`** (or `{ window, region }` for a sub-area): it captures only the window/area,
 encodes fewer pixels (faster) and costs far fewer vision tokens than a full-screen shot. Image coordinates for
@@ -88,9 +170,16 @@ await jump.uia.clickText("Sign in")              // first interactive element wh
 await jump.uia.clickText(/save|cancel/i, { window, role: "button", exact: false, index: 0 })
 ```
 - Default `click`/`setValue` use real mouse/keyboard (reliable, visible in the overlay, logged as "UIA click…").
-- `uia.tree`/`uia.query`/`uia.find` ids belong to the last inspected window and are cached: `click`/`setValue`/
-  `invoke` reuse the snapshot instead of re-enumerating the tree. **Call `uia.tree()`/`find()` again after the UI
-  changes** (new dialog/tab) because rects/ids can shift.
+- **Protected values and bounds:** UIA reads suppress current values for password-like fields using
+  `CurrentIsPassword` and conservative sensitive-field-name heuristics. Suppressed values are omitted from
+  `tree`/`query`/`find`/`fill` results, the snapshot cache, and value-based filter matching (`value`/`equals`/
+  `contains`). Writes are still attempted, but `uia.setValue` (both ValuePattern and keyboard fallback) and
+  `uia.fill` return an empty `value` for protected fields. Field names/labels are not redacted. Walking is
+  bounded to 2,000 inspected nodes, 420 raw candidates, 300 returned elements, and 4,096 characters per raw value.
+- `uia.tree`/`uia.query`/`uia.find` ids belong to the last inspected window and are cached (30 s snapshot TTL):
+  `click`/`setValue`/`invoke` reuse the snapshot instead of re-enumerating the tree. The snapshot is cleared
+  when the batch ends or after a pause/takeover. **Call `uia.tree()`/`find()` again after the UI changes**
+  (new dialog/tab) because rects/ids can shift.
 - Edit fields may have no `name`; `includeText:true` lists nearby labels as `text` elements, or use tab order/rect.
   `uia.fill(label, value)` automates that association; if no label/field pair matches it throws a clear error.
 - `uia.clickText` defaults to interactive roles only; pass `role` to narrow (e.g. `"button"`), `exact:true` for
@@ -119,9 +208,11 @@ await jump.press("ctrl+plus"); await jump.press("ctrl+minus")   // zoom in/out
 await jump.press("ctrl+a", { holdMs: 15, gapMs: 8 })
 // JUMP attempts to release outstanding keys when the script exits, including on error or timeout.
 await jump.keyDown("shift"); await jump.keyUp("shift")           // Hold keys within one execute call.
-await jump.type("Hello, world\nSecond line", { method: "auto", restoreClipboard: false })
+await jump.type("Hello, world\nSecond line", { method: "auto", restoreClipboard: true })
 // method: "auto" (default: writes the clipboard and sends Ctrl+V) | "paste" | "unicode"
-//   - auto/paste: fast and exact (accents, emoji, long text). Overwrites the clipboard unless restoreClipboard:true.
+//   - auto/paste: fast and exact (accents, emoji, long text). Restores compatible clipboard formats after
+//     pasting by default (restoreClipboard defaults to true); set restoreClipboard:false to leave the pasted
+//     text on the clipboard. If the clipboard cannot be safely restored, falls back to Unicode typing.
 //   - unicode: types character-by-character with Unicode packets (layout independent, no clipboard use).
 //     Default 12 ms per char (reliable on WinUI/Notepad); pass delayMs:0 to burst, or delayMs:12+ explicitly.
 //   - In "auto", passing delayMs > 0 switches to Unicode typing with that delay.
@@ -132,6 +223,10 @@ up, down, left, right, capslock, numlock, printscreen, menu, plus, minus, equal,
 backtick, bracketleft, bracketright, backslash, quote, semicolon, numpad0-9, numpadenter, numpadadd,
 numpadsubtract, numpadmultiply, numpaddivide, numpaddecimal, ctrl, shift, alt, win, rctrl, rshift, ralt, rwin.
 `press` sends virtual-key + scancode events; `type` with Unicode packets sends Enter for `\n` and Tab for `\t`.
+Explicit `keyDown` keys are tracked only after successful injection and released in reverse order on matching
+`keyUp`, pause/takeover, or batch end. Cleanup is best effort: a blocking native call can delay it, and process
+termination/crash or an OS-level failure can leave inputs unreleased. Mouse modifiers/buttons held inside
+`click`/`drag`/`press` are also released on failure paths.
 
 ### Spanish-localized shortcuts (important on this desktop)
 
@@ -235,15 +330,31 @@ await jump.apps({ query: "calc", refresh: false })
 await jump.clipboard.read()         // -> string (empty when clipboard has no text)
 await jump.clipboard.write("text")  // -> { chars }
 ```
+`clipboard.read`/`clipboard.write` are high-impact operations, access full clipboard text directly, and are
+bounded to 4,000,000 UTF-16 units; `write` replaces the clipboard by design. `type` preserves compatible
+clipboard formats by default as described under Keyboard.
+
+The app index uses an in-memory cache and a disk cache at `%LOCALAPPDATA%\JUMP\apps-cache.json` (falling back to
+`%TEMP%\jump-apps-cache.json`) with a 12-hour TTL. The disk cache is schema version 2 with strict size/entry/
+metadata/path validation; malformed, non-regular, symlinked, stale, future-dated, or empty caches are treated as
+misses and rebuilt atomically from authoritative sources. Cache read/write is skipped when JUMP is elevated or
+elevation cannot be determined. Before resolving a cached launch target, Start Menu `.lnk` targets/arguments are
+re-read with `IShellLinkW` and validated under the Programs folders, and UWP entries are verified through
+`shell:AppsFolder\<AUMID>`; a failed cached candidate triggers one bounded rescan. UWP enumeration uses
+`powershell.exe` from the Windows system directory, never `PATH`. Partial/cancelled scans are not cached. The
+cache has no cryptographic signature: same-user tampering can force a rescan or alter non-launch list metadata,
+and shortcut resolution remains subject to normal Windows ACL/TOCTOU behavior and an interactive session.
 
 ## Saved flows (reusable recipes)
 
-Store a parameterized JS recipe once and run it later with one call; flows live in `.jump/flows/<name>.js`
-(or `JUMP_FLOWS_DIR`). The file body runs as `async (args) => { <body> }` with `jump`, `args`, `console`,
-`sleep` available; use `return` for the result.
+Store a parameterized JS recipe once and run it later with one call; flows live in
+`<JUMP_FLOWS_DIR or .jump/flows>/<name>.js`. Names are limited to letters, digits, `_`, `-`, and `.` (max 64
+characters, no leading dot, no `..`). The file body is prepended with an optional `// @description: ...`
+comment for the `description` option, runs as `async (args) => { <body> }` with `jump`, `args`, `console`, and
+`sleep` available, and uses `return` for the result. Flow content is limited to 256 KiB.
 
 ```js
-await jump.flows.list()        // -> [{ name, description, chars }]
+await jump.flows.list()        // -> [{ name, description, chars }] (unverified files: empty description)
 await jump.flows.save("bloc-escribir", `
 const l = await jump.launch("notepad", { waitForWindow: { app: "notepad" }, timeoutMs: 12000 });
 if (!l.found) throw new Error("Notepad did not open");
@@ -256,10 +367,93 @@ const out = await jump.flows.run("bloc-escribir", { texto: "Hello from a flow" }
 await jump.flows.read("bloc-escribir")   // source code string
 await jump.flows.remove("bloc-escribir") // -> { removed: true|false }
 ```
-`jump.flows.run` executes in the same sandbox and returns the flow's return value. Errors inside the flow throw
-to the caller. Saved flows are plain local JS files: keep them small, parameterized and with a `@description`
-comment so `jump.flows.list()` is self-documenting.
+- **Integrity:** `flows.save` writes the flow and then a sibling `<flow-file>.trust` JSON record
+  (`version: 1`, `algorithm: "sha256"`, `digest`, `provenance: "local-save"`), using same-directory temporary
+  files, fsync, and rename; the digest covers the exact saved bytes. `flows.read` and `flows.run` verify UTF-8,
+  the size bound, path safety (no `..`, no reparse points/symlinks anywhere in the existing path chain, no-follow
+  opens), and the SHA-256 digest before returning code. Missing, corrupt, or mismatched trust records fail closed.
+- **Operator approval:** a pre-existing or externally edited flow must be re-saved locally or explicitly approved
+  for the current process via `JUMP_FLOW_APPROVED_DIGEST` (single digest) or `JUMP_FLOW_APPROVED_DIGESTS`
+  (comma/whitespace-separated) in the trusted launcher environment. Each digest is 64 hex characters, optionally
+  prefixed with `sha256:`. Approval is checked at read time and not persisted; remove the variable to revoke it.
+  Malformed approval configuration fails flow reads closed.
+- **Elevation:** every `flows.*` operation is denied while JUMP runs elevated or elevation cannot be verified.
+- **Listing:** `flows.list` lists at most 64 flows (scanning up to 256 candidates). Verified flows expose their
+  description (clipped to 200 characters); unverified regular local files under the size bound are still listed
+  with an empty description and character count, and remain unreadable/unrunnable. Very large directories may not
+  show every flow.
+- **Removal:** `flows.remove` deletes both the flow and its trust record; missing files are idempotent.
+- **Execution:** `flows.run` reads the verified flow, runs it in the same sandbox, and returns the flow's return
+  value. Errors inside the flow throw to the caller. Every nested `jump.*` host call inside a flow is checked
+  against the active policy. Save/remove/run operations must be permitted by the active profile/allowlist, so
+  keep flows small, parameterized, and described with a `@description` comment.
+- **Limits:** the trust sidecar has no OS ACL, secret key, or signature beyond the digest; a same-user process
+  that can write both the flow and its sidecar can rewrite trust. Simultaneous sidecar writers are not protected
+  by a cross-process lock, and a crash between the flow write and trust write fails closed on the next read.
+  Reparse checks and no-follow opens reduce but do not eliminate OS-level TOCTOU races.
 
+## Human takeover, pause, emergency stop, and data lifecycle
+
+- **Human takeover:** low-level keyboard and mouse hooks watch physical activity while a batch owns control.
+  Physical keyboard/mouse activity (including clicking outside JUMP's own windows) latches a takeover pause;
+  JUMP-injected input and clicks on JUMP's decorative overlay or native control panel are ignored. Any explicit
+  `Pause` from the panel also latches a pause. The batch blocks at its next host-call checkpoint; pause time is
+  excluded from the script timeout. Held keys are released and attached screenshots, click-coordinate space,
+  marks, and UIA window selection are cleared because they are stale. No host call is replayed after resume.
+- **Continue:** clears manual/takeover pause, then `Batch::checkpoint` requires the foreground window to match
+  the acquisition baseline exactly; if it changed, the batch stops with `foreground_changed`. After `Continue`,
+  re-capture screenshots, re-create marks, and re-inspect UIA state before acting.
+- **Emergency stop:** the native control panel's `Emergency stop` button or the physical `Ctrl+Alt+Pause` chord
+  latches a session-wide suspension, cancels queued waiters, and makes the active batch fail at its next
+  checkpoint with `cancelled`; new acquisitions are rejected. `Reactivate manually` (rearm) clears the emergency
+  latch and pause flags, but never revives a cancelled batch and never preempts a live owner that has not released
+  yet.
+- **Native controls:** a separate topmost control window with mouse-operated `Pause`, `Continue`,
+  `Emergency stop`, and `Reactivate manually` buttons is independent of the decorative activity overlay. It
+  ignores `JUMP_OVERLAY=0` / `overlay::disable()`, blocks close messages, is excluded from captures, and shows
+  shared control status, process elevation, effective `JUMP_PROFILE` (conservative `observe` fallback display),
+  and the client label marked reported/unverified. Its buttons do not take keyboard focus, it is positioned once
+  at startup without live DPI/monitor re-layout, and button enablement is heuristic from status text. `Pause` and
+  `Continue` are mouse-operated panel buttons only; `Ctrl+Alt+Pause` is the physical emergency-stop chord.
+- **MCP request cancellation:** `notifications/cancelled` or transport disconnect is checked once immediately
+  before `run_script` starts. A not-yet-started request returns without running anything. It never triggers the
+  global emergency stop, so it does not cancel unrelated queued or running jobs. CodeMode exposes no per-job
+  mid-run cancellation handle from the MCP server; an already-running script continues to completion or its
+  timeout, and its result is discarded if the request is gone. The in-flight permit is held until the blocking
+  task returns.
+- **Queueing:** managed batches coordinate across threads and JUMP processes in the same interactive Windows
+  session through a session-local shared control state (`Local\JUMP.Control.V1.*`, FIFO queue, 64 waiters,
+  120-second default acquisition timeout). One batch owns desktop control at a time; stale owners are reaped by
+  PID plus process creation time. If control state or safety hooks are unavailable, acquisition fails closed
+  (`control_unavailable`). Coordination is session-local, not across different Windows sessions/desktops.
+- **Cancellation limits:** cancellation, pause, and timeouts are cooperative between Win32/DXGI/COM operations.
+  A blocking native call already in progress can delay pause/cancel/timeout/cleanup until it returns, and some
+  operations only check between polling slices. Process termination/crash cannot run cleanup. A standard-
+  integrity JUMP cannot send input to elevated windows due to UIPI; UAC secure desktop/lock screen cannot be
+  automated. `run_script_isolated` (offline test path) enforces policy/budgets/timeouts without acquiring a
+  control batch, calling the controller, or touching overlay/desktop hooks.
+- **Per-batch cleanup:** every managed execution path (success, JS error, timeout, cancellation, runtime/context
+  init error, unwinding) releases owned inputs, calls `Controller::finish_batch()` (drops cached DXGI frames and
+  clears the UIA snapshot cache), drops the control batch, ends overlay activity, and clears host logs, images,
+  marks, coordinate space, and UIA selection. No automatic screenshots are taken; explicitly attached images are
+  in-memory only for the current call and are never persisted to disk by CodeMode or the MCP server. The MCP
+  server returns attached images in the tool result (base64 content with image count metadata); the calling
+  client/provider controls any forwarding or storage of returned images. Other CLI commands (`jump repl`,
+  `jump agent`, `jump doctor`) have their own artifact behavior under `.jump` and are separate from the MCP
+  server.
+- **Result contents:** `execute` returns text/logs plus any attached JPEG images in order and structured content
+  with `id`/`runId`, terminal `state` (`completed`, `failed`, `timed_out`, `cancelled`, `rejected`), `ok`,
+  `result`, structured `error` (`{code, message}` or null), `errorMessage`, `logs`, attached image count, and
+  timings including `pausedMs`, `screenshots`, `screenshotsMs`, and `hostCalls`. Stable error codes include
+  `script_too_large`, `permission_denied`, `timed_out`, `cancelled`, `control_unavailable`, `control_error`,
+  `foreground_changed`, `budget_exceeded`, `flow_integrity`, `desktop_unavailable`, `invalid_arguments`,
+  `runtime_error`, and `host_error`.
+- **Privacy limits:** clipboard restore is best-effort for compatible memory-backed formats and skipped if the
+  clipboard sequence changed after JUMP's paste; a racing process or partial restore can leave partial contents.
+  Direct `clipboard.write` intentionally replaces the clipboard. Password detection in UIA is heuristic, field
+  labels are not redacted, and script-supplied values can still appear in `setValue`/`fill` responses, script
+  results, logs, and returned data. Returned data and screenshots remain available to the MCP client/provider;
+  review its retention and privacy behavior before using real desktop data.
 
 ## Recommended patterns
 
@@ -289,7 +483,14 @@ comment so `jump.flows.list()` is self-documenting.
 9. **Reuse what works:** for repetitive multi-step tasks, save the working script as a parameterized flow with
    `jump.flows.save(name, code, {description})` and call `jump.flows.run(name, args)` next time.
 10. **Errors throw** with a message; catch them to recover (`try { ... } catch (e) { return String(e); }`).
-    Elevated windows need JUMP elevated; UAC secure desktop/lock screen cannot be automated.
+    A standard-integrity JUMP cannot send input to elevated windows (UIPI); UAC secure desktop/lock screen cannot
+    be automated, and JUMP refuses all `flows.*` operations when elevated.
+11. **Respect pause, takeover, and stop.** Physical keyboard/mouse activity during a batch latches a takeover
+    pause; use the native panel's `Pause`/`Continue`/`Emergency stop`/`Reactivate manually`, or physical
+    `Ctrl+Alt+Pause` for emergency stop. After `Continue`, recapture screenshots and re-inspect UIA before acting
+    because pre-pause images, click space, marks, and UIA selection were discarded. Do not retry an action whose
+    outcome is uncertain; reassess first. Cancellation and timeouts are cooperative and can be delayed by a
+    blocking native call.
 
 ## Examples
 

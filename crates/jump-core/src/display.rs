@@ -114,6 +114,9 @@ fn display_device_name(device: &[u16; 32]) -> String {
 
 /// Enumerates physical monitors; the primary comes first (index 0).
 pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
+    if crate::control::cancelled() {
+        return Err(JumError::msg("monitor enumeration cancelled"));
+    }
     let mut raw: Vec<RawMonitor> = Vec::new();
     unsafe {
         let ok = EnumDisplayMonitors(
@@ -197,6 +200,7 @@ pub fn resolve_capture_region(
                     .unwrap_or(false)
             })
             .map(|m| m.index);
+        crate::capture::validate_region(clamped)?;
         return Ok((clamped, mon));
     }
 
@@ -204,15 +208,14 @@ pub fn resolve_capture_region(
         None => {
             let m =
                 primary_monitor(monitors).ok_or_else(|| JumError::msg("no monitors detected"))?;
-            Ok((
-                Rect {
-                    x: m.x,
-                    y: m.y,
-                    width: m.width,
-                    height: m.height,
-                },
-                Some(m.index),
-            ))
+            let rect = Rect {
+                x: m.x,
+                y: m.y,
+                width: m.width,
+                height: m.height,
+            };
+            crate::capture::validate_region(rect)?;
+            Ok((rect, Some(m.index)))
         }
         Some(MonitorSel::Index(i)) => {
             let m = monitors.get(*i).ok_or_else(|| {
@@ -221,47 +224,47 @@ pub fn resolve_capture_region(
                     monitors.len().saturating_sub(1)
                 ))
             })?;
-            Ok((
-                Rect {
-                    x: m.x,
-                    y: m.y,
-                    width: m.width,
-                    height: m.height,
-                },
-                Some(m.index),
-            ))
+            let rect = Rect {
+                x: m.x,
+                y: m.y,
+                width: m.width,
+                height: m.height,
+            };
+            crate::capture::validate_region(rect)?;
+            Ok((rect, Some(m.index)))
         }
         Some(MonitorSel::Name(name)) => {
             let key = name.trim().to_lowercase();
             match key.as_str() {
-                "all" | "virtual" | "desktop" => Ok((vs, None)),
+                "all" | "virtual" | "desktop" => {
+                    crate::capture::validate_region(vs)?;
+                    Ok((vs, None))
+                }
                 "primary" | "main" => {
                     let m = primary_monitor(monitors)
                         .ok_or_else(|| JumError::msg("no monitors detected"))?;
-                    Ok((
-                        Rect {
-                            x: m.x,
-                            y: m.y,
-                            width: m.width,
-                            height: m.height,
-                        },
-                        Some(m.index),
-                    ))
+                    let rect = Rect {
+                        x: m.x,
+                        y: m.y,
+                        width: m.width,
+                        height: m.height,
+                    };
+                    crate::capture::validate_region(rect)?;
+                    Ok((rect, Some(m.index)))
                 }
                 _ => {
                     if let Ok(i) = key.parse::<usize>() {
                         let m = monitors.get(i).ok_or_else(|| {
                             JumError::invalid(format!("monitor index {i} out of range"))
                         })?;
-                        return Ok((
-                            Rect {
-                                x: m.x,
-                                y: m.y,
-                                width: m.width,
-                                height: m.height,
-                            },
-                            Some(m.index),
-                        ));
+                        let rect = Rect {
+                            x: m.x,
+                            y: m.y,
+                            width: m.width,
+                            height: m.height,
+                        };
+                        crate::capture::validate_region(rect)?;
+                        return Ok((rect, Some(m.index)));
                     }
                     let m = monitors
                         .iter()
@@ -270,15 +273,14 @@ pub fn resolve_capture_region(
                                 || m.device.to_lowercase().contains(&key)
                         })
                         .ok_or_else(|| JumError::invalid(format!("unknown monitor {name:?}")))?;
-                    Ok((
-                        Rect {
-                            x: m.x,
-                            y: m.y,
-                            width: m.width,
-                            height: m.height,
-                        },
-                        Some(m.index),
-                    ))
+                    let rect = Rect {
+                        x: m.x,
+                        y: m.y,
+                        width: m.width,
+                        height: m.height,
+                    };
+                    crate::capture::validate_region(rect)?;
+                    Ok((rect, Some(m.index)))
                 }
             }
         }
