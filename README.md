@@ -1,18 +1,18 @@
 ![JUMP · Windows MCP](docs/assets/banner.png)
 
-# JUMP · Control de escritorio para Windows
+# JUMP · Desktop control for Windows
 
-<img src="docs/assets/jump.png" align="right" width="112" alt="Mascota de JUMP, una computadora con orejas de conejo">
+<img src="docs/assets/jump.png" align="right" width="112" alt="The JUMP mascot, a computer with bunny ears">
 
-JUMP conecta un agente con tu sesión de Windows mediante MCP. En una sola llamada puede abrir una aplicación, esperar a que aparezca una ventana, consultar sus controles y comprobar el resultado. El agente decide qué hacer y JUMP ejecuta las acciones localmente.
+JUMP connects an AI agent to your Windows desktop through the Model Context Protocol (MCP). In a single call, the agent can launch an app, wait for a window to appear, inspect its controls, and verify the result. The agent decides what to do, and JUMP carries out the actions locally.
 
-**MVP funcional** · Windows 10/11 x64 · Rust · QuickJS · MCP por stdio
+**Working MVP** · Windows 10/11 x64 · Rust · QuickJS · MCP over stdio
 
-[Instalación](#instalación) · [API de JavaScript](crates/jump-codemode/src/help.md) · [Guía técnica](docs/GUIA.md) · [Plan de trabajo](#plan-de-trabajo)
+[Installation](#installation) · [JavaScript API](crates/jump-codemode/src/help.md) · [Technical guide (Spanish)](docs/GUIA.md) · [Roadmap](#roadmap)
 
-## Instalación
+## Installation
 
-Necesitas una sesión interactiva de Windows, Rust estable con el toolchain MSVC y Visual Studio Build Tools con C++.
+You need an interactive Windows session, stable Rust with the MSVC toolchain, and Visual Studio Build Tools with C++ support.
 
 ```powershell
 git clone https://github.com/BunBnnuy/JUMP.git
@@ -21,7 +21,7 @@ cargo build --release --locked -p jump-mcp
 (Resolve-Path .\target\release\jump.exe).Path
 ```
 
-Configura tu cliente MCP para lanzar el ejecutable con el argumento `mcp`. Sustituye la ruta de ejemplo por la que devolvió PowerShell. **El servidor MCP funciona sin archivo .env y sin clave de OpenCode.**
+Configure your MCP client to launch the executable with the `mcp` argument. Replace the example path below with the path PowerShell printed. **The MCP server requires neither an `.env` file nor an OpenCode API key.**
 
 ```json
 {
@@ -34,51 +34,51 @@ Configura tu cliente MCP para lanzar el ejecutable con el argumento `mcp`. Susti
 }
 ```
 
-La [guía de configuración](docs/GUIA.md#usar-como-servidor-mcp) incluye los formatos de OpenCode, Claude Desktop y Codex.
+The [configuration guide (Spanish)](docs/GUIA.md#usar-como-servidor-mcp) includes examples for OpenCode, Claude Desktop, and Codex.
 
-## Primera consulta
+## Your first query
 
-Pide al agente que use `help` para consultar la API y después `execute` para contar las ventanas visibles. Este ejemplo devuelve el total sin compartir sus títulos ni pedir una captura.
+Ask the agent to call `help` to explore the API, then use `execute` to count visible windows. This example returns only the count, without sharing window titles or requesting a screenshot.
 
 ```js
-const ventanas = await jump.windows();
-return { total: ventanas.length };
+const windows = await jump.windows();
+return { total: windows.length };
 ```
 
-Con CodeMode, el agente combina llamadas a `jump.*` en JavaScript. Cada ejecución tiene un límite predeterminado de 30 segundos, 128 MiB de memoria para QuickJS y hasta 8 capturas adjuntas.
+CodeMode lets the agent combine multiple `jump.*` calls in JavaScript. Each execution has a default timeout of 30 seconds, a 128 MiB QuickJS heap limit, and a maximum of eight attached screenshots.
 
-## Qué funciona hoy
+## Current features
 
-| Área | Capacidades disponibles |
+| Area | What the agent can do |
 | --- | --- |
-| Aplicaciones | Buscar y abrir programas, localizar ventanas, enfocar y esperar cambios. |
-| Accesibilidad | Consultar el árbol de Windows UI Automation, localizar controles, rellenar campos y verificar valores. |
-| Entrada | Usar teclado, ratón, arrastre, desplazamiento y portapapeles. |
-| Pantalla | Capturar monitores, ventanas o regiones con DXGI y respaldo GDI. Devolver imágenes al cliente MCP. |
-| Automatización | Combinar condiciones y esperas, guardar flujos JavaScript parametrizados y volver a ejecutarlos. |
-| Visibilidad | Mostrar en pantalla la actividad del agente y las acciones recientes. |
+| Apps and windows | Find and launch apps, locate windows, bring them into focus, and wait for changes. |
+| Accessibility | Inspect the Windows UI Automation tree, locate controls, fill in fields, and verify values. |
+| Input | Use the keyboard, mouse, and clipboard, including drag and scroll gestures. |
+| Screen capture | Capture monitors, windows, or regions using DXGI with a GDI fallback and return images to the MCP client. |
+| Automation | Combine conditions and waits, save parameterized JavaScript workflows, and run them again. |
+| On-screen feedback | Show the agent’s activity and recent actions in an overlay. |
 
 > [!WARNING]
-> JUMP controla un escritorio real. El aislamiento de QuickJS limita el intérprete, pero las funciones autorizadas por el servidor actual permiten abrir programas, escribir y leer información de la sesión. Usa un cliente de confianza y empieza con una cuenta estándar en un entorno de prueba. Las capturas que recibe el cliente pueden llegar a su proveedor de IA.
+> JUMP controls a real desktop. QuickJS isolates the JavaScript runtime, but the current server API lets agents launch programs, type, and read information from your session. Use a trusted client and start with a standard user account in a test environment. Your MCP client may forward screenshots to its AI provider.
 
-## Plan de trabajo
+## Roadmap
 
-Las siguientes funciones están propuestas y todavía no forman parte de las garantías del MVP.
+The following features are planned for future releases. The current MVP does not yet provide these safeguards.
 
-- [ ] **Base de ejecución.** Tratar cada llamada a `execute` como un lote con estado, límites, cancelación y limpieza de recursos.
-- [ ] **Permisos y confianza.** Heredar permisos mediante integraciones confiables del cliente, ofrecer perfiles locales y validar cachés y flujos externos, especialmente si JUMP se ejecuta elevado.
-- [ ] **Privacidad.** Capturar solo cuando el agente lo solicite y liberar las imágenes locales al entregar el lote o cancelarlo. Ocultar valores protegidos de UIA, permitir su escritura y restaurar el portapapeles después de un pegado auxiliar sin pisar cambios del usuario.
-- [ ] **Concurrencia.** Coordinar una cola por escritorio entre agentes e instancias de JUMP.
-- [ ] **Prioridad humana.** Pausar cuando el usuario tome el teclado o el ratón. Conservar el progreso en memoria y validar la ventana antes de seguir con **Continuar**. Si una acción quedó en estado incierto, pedir una reevaluación antes de repetirla.
-- [ ] **Emergencia.** Cancelar el lote y la cola, liberar teclas y botones y suspender el control hasta la reactivación manual.
-- [ ] **Controles en pantalla.** Mostrar estado, permisos y acciones sin exponer el texto escrito. Añadir controles de pausa, continuación y emergencia.
-- [ ] **Validación.** Comprobar compatibilidad de scripts, varias instancias, interrupciones, privacidad, rendimiento y configuraciones multimonitor.
+- [ ] **Execution lifecycle.** Treat each `execute` call as a batch with its own state, limits, cancellation, and resource cleanup.
+- [ ] **Permissions and trust.** Inherit permissions through trusted client integrations, offer local profiles, and validate caches and external workflows, especially when JUMP runs with elevated privileges.
+- [ ] **Privacy.** Capture screenshots only on request and release local copies when JUMP delivers the batch results or cancels the batch. Hide protected UI Automation values while allowing writes. Restore the clipboard after using it to paste text, preserving any changes the user made in the meantime.
+- [ ] **Concurrency.** Coordinate agents and JUMP instances through a shared queue for each desktop.
+- [ ] **User takeover.** Pause when the user takes control of the keyboard or mouse. Keep progress in memory and verify the target window when the user clicks **Continue**. If the outcome of an action is uncertain, ask the agent to reassess before retrying.
+- [ ] **Emergency stop.** Cancel the current batch and queued work, release held keys and mouse buttons, and suspend automation until the user manually reactivates it.
+- [ ] **On-screen controls.** Show status, permissions, and recent actions without exposing typed text. Add controls to pause, resume, and stop automation.
+- [ ] **Validation.** Test script compatibility, multiple instances, interruptions, privacy, performance, and multi-monitor setups.
 
-El desarrollo se centra en el servidor MCP. Los comandos auxiliares de pruebas con modelos externos son independientes y no se necesitan para usar el servidor.
+Development focuses on the MCP server. The optional commands for testing with external AI models run independently of the server.
 
-## Documentación
+## Documentation
 
-- [Guía técnica y comandos auxiliares](docs/GUIA.md)
-- [Referencia de la API de CodeMode](crates/jump-codemode/src/help.md)
-- [Auditoría de seguridad del MVP](docs/AUDITORIA-SEGURIDAD.md)
-- [Plan técnico original](docs/PLAN.md) · Antecedentes del proyecto. El alcance vigente se resume en este README.
+- [Technical guide and auxiliary commands (Spanish)](docs/GUIA.md)
+- [CodeMode API reference](crates/jump-codemode/src/help.md)
+- [MVP security audit (Spanish)](docs/AUDITORIA-SEGURIDAD.md)
+- [Original technical plan (Spanish)](docs/PLAN.md) · Historical context. This README summarizes the current scope.
