@@ -37,7 +37,7 @@ fn open_clipboard_retry() -> Result<()> {
     })
 }
 
-/// Lee texto Unicode del portapapeles (cadena vacía si no hay texto).
+/// Reads Unicode text from the clipboard (empty string if there is no text).
 pub fn read_text() -> Result<String> {
     let _guard = lock();
     open_clipboard_retry()?;
@@ -67,7 +67,7 @@ pub fn read_text() -> Result<String> {
     res
 }
 
-/// Escribe texto Unicode en el portapapeles (reintenta si otro proceso lo tiene abierto).
+/// Writes Unicode text to the clipboard (retries if another process has it open).
 pub fn write_text(text: &str) -> Result<()> {
     let _guard = lock();
     let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();

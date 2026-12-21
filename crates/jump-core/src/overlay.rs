@@ -1,14 +1,14 @@
-//! Overlay visual de JUPM: indica en pantalla que una IA está controlando el PC.
+//! Visual overlay for JUMP: indicates on screen that an AI is controlling the PC.
 //!
-//! - Borde azul alrededor de todos los monitores.
-//! - Etiqueta «<Aplicación de origen> está controlando tu PC» en cada monitor.
-//! - Panel compacto con las últimas 3 acciones (en el monitor primario).
-//! - Cursor celeste + ondas al enviar clicks.
+//! - Blue border around all monitors.
+//! - Label “<Source app> is controlling your PC” on each monitor.
+//! - Compact panel with the last 3 actions (on the primary monitor).
+//! - Sky-blue cursor + ripples when sending clicks.
 //!
-//! Implementación: ventana layered (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
-//! WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) que cubre el escritorio virtual, dibujada por software con
-//! `tiny-skia` + `ab_glyph` y presentada con `UpdateLayeredWindow`. Se excluye de las capturas
-//! (`WDA_EXCLUDEFROMCAPTURE`) para que las screenshots que ve el modelo no incluyan el overlay.
+//! Implementation: layered window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
+//! WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) covering the virtual desktop, drawn in software with
+//! `tiny-skia` + `ab_glyph` and presented with `UpdateLayeredWindow`. It is excluded from captures
+//! (`WDA_EXCLUDEFROMCAPTURE`) so the screenshots the model sees do not include the overlay.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -52,7 +52,7 @@ const RIPPLE_MS: f32 = 520.0;
 const OVERLAY_TICK_MS: u64 = 33;
 
 // ---------------------------------------------------------------------------
-// API global (hilo-segura)
+// Global API (thread-safe)
 // ---------------------------------------------------------------------------
 
 enum Cmd {
@@ -64,7 +64,7 @@ enum Cmd {
         y: i32,
         pulse: bool,
     },
-    /// Rectángulo físico de interés (captura de ventana/región); None = contorno de todos los monitores.
+    /// Physical rectangle of interest (window/region capture); None = outline of all monitors.
     FocusRegion(Option<Rect>),
     Source(String),
     Disable,
@@ -90,7 +90,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Convierte el nombre del cliente MCP (p. ej. `opencode`, `claude-ai`, `codex`) en una etiqueta amigable.
+/// Converts the MCP client name (e.g. `opencode`, `claude-ai`, `codex`) into a friendly label.
 pub fn friendly_source_name(raw: &str) -> String {
     let r = raw.trim();
     if r.is_empty() {
@@ -121,8 +121,8 @@ pub fn friendly_source_name(raw: &str) -> String {
     mapped.chars().take(28).collect()
 }
 
-/// Activa el overlay indicando la aplicación de origen (p. ej. "OpenCode").
-/// Respeta `JUMP_OVERLAY=0` para desactivarlo por completo.
+/// Enables the overlay indicating the source application (e.g. "OpenCode").
+/// Respects `JUMP_OVERLAY=0` to disable it completely.
 pub fn enable(source: &str) {
     if let Ok(v) = std::env::var("JUMP_OVERLAY") {
         if matches!(
@@ -147,7 +147,7 @@ pub fn is_enabled() -> bool {
     global().enabled.load(Ordering::Relaxed)
 }
 
-/// Cambia la etiqueta de origen (p. ej. al recibir `clientInfo` del cliente MCP).
+/// Changes the source label (e.g. when receiving `clientInfo` from the MCP client).
 pub fn set_source(source: &str) {
     let name = friendly_source_name(source);
     let g = global();
@@ -191,17 +191,17 @@ fn send(cmd: Cmd) -> bool {
         .unwrap_or(false)
 }
 
-/// Marca el inicio de una ejecución de `execute` (mantiene el overlay visible mientras dure).
+/// Marks the start of an `execute` run (keeps the overlay visible while it lasts).
 pub fn begin_activity() {
     let _ = send(Cmd::Begin);
 }
 
-/// Marca el fin de una ejecución; el overlay permanece visible durante el periodo de gracia.
+/// Marks the end of a run; the overlay stays visible during the grace period.
 pub fn end_activity() {
     let _ = send(Cmd::End);
 }
 
-/// Registra una acción para el log en pantalla (se muestran las 3 últimas).
+/// Records an action for the on-screen log (the last 3 are shown).
 pub fn record_action(text: impl Into<String>) {
     let text: String = text.into();
     if text.trim().is_empty() {
@@ -210,19 +210,19 @@ pub fn record_action(text: impl Into<String>) {
     let _ = send(Cmd::Action(text));
 }
 
-/// Muestra el cursor celeste en coordenadas físicas de pantalla; `pulse` dibuja una onda (clicks).
+/// Shows the sky-blue cursor in physical screen coordinates; `pulse` draws a ripple (clicks).
 pub fn show_cursor(x: i32, y: i32, pulse: bool) {
     let _ = send(Cmd::Cursor { x, y, pulse });
 }
 
-/// Limita el contorno azul del overlay a una región física de pantalla (zona de interés capturada).
-/// Con `None` se dibuja el contorno alrededor de todos los monitores.
+/// Limits the overlay's blue outline to a physical screen region (captured area of interest).
+/// With `None`, the outline is drawn around all monitors.
 pub fn set_focus_region(rect: Option<Rect>) {
     let _ = send(Cmd::FocusRegion(rect));
 }
 
 // ---------------------------------------------------------------------------
-// Estado del hilo del overlay
+// Overlay thread state
 // ---------------------------------------------------------------------------
 
 struct MonTile {
@@ -271,7 +271,7 @@ struct Ripple {
     start: Instant,
 }
 
-/// Región de interés activa, relativa al origen del escritorio virtual.
+/// Active region of interest, relative to the virtual desktop origin.
 #[derive(Clone, Copy)]
 struct FocusRect {
     x: f32,
@@ -294,7 +294,7 @@ struct OverlayState {
     disabled: bool,
     cursor: Option<CursorState>,
     ripples: Vec<Ripple>,
-    /// Si es Some, el contorno azul y la etiqueta se dibujan solo alrededor de esta región.
+    /// If Some, the blue outline and label are drawn only around this region.
     focus: Option<FocusRect>,
     last_topmost: Instant,
 }
@@ -337,8 +337,8 @@ impl OverlayState {
         match cmd {
             Cmd::Begin => {
                 self.busy = self.busy.saturating_add(1);
-                // Cada execute arranca con el contorno en todos los monitores; una captura de
-                // ventana/región lo reduce a esa zona de interés.
+                // Each execute starts with the outline on all monitors; a window/region capture
+                // reduces it to that area of interest.
                 self.focus = None;
                 self.touch(now);
             }
@@ -548,7 +548,7 @@ fn create_overlay_win() -> Option<OverlayWin> {
     let width = vs.width.max(1);
     let height = vs.height.max(1);
 
-    // Garantiza que el borde no quede fuera del escritorio virtual.
+    // Ensures the border does not fall outside the virtual desktop.
     let tiles: Vec<MonTile> = mons
         .iter()
         .map(|m| MonTile {
@@ -585,7 +585,7 @@ fn create_overlay_win() -> Option<OverlayWin> {
             lpszClassName: w!("JumpOverlayWindow"),
             hIconSm: Default::default(),
         };
-        // Si la clase ya existe (reintento), RegisterClassExW falla y se ignora.
+        // If the class already exists (retry), RegisterClassExW fails and is ignored.
         let _ = RegisterClassExW(&wc);
 
         let ex_style =
@@ -607,8 +607,8 @@ fn create_overlay_win() -> Option<OverlayWin> {
             Ok(h) if !h.0.is_null() => h,
             _ => return None,
         };
-        // Excluir el overlay de las capturas de pantalla (incluidas las de JUPM).
-        // JUMP_OVERLAY_SHOW_IN_CAPTURE=1 lo desactiva solo para depuración visual.
+        // Exclude the overlay from screen captures (including those from JUMP).
+        // JUMP_OVERLAY_SHOW_IN_CAPTURE=1 disables this only for visual debugging.
         let visible_in_capture = matches!(
             std::env::var("JUMP_OVERLAY_SHOW_IN_CAPTURE")
                 .ok()
@@ -668,7 +668,7 @@ impl OverlayWin {
         let n = (self.width as usize) * (self.height as usize) * 4;
         let src = pix.data();
         let len = n.min(src.len());
-        // tiny-skia entrega RGBA premultiplicado; UpdateLayeredWindow espera BGRA premultiplicado.
+        // tiny-skia delivers premultiplied RGBA; UpdateLayeredWindow expects premultiplied BGRA.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, n) };
         let mut i = 0;
         while i + 3 < len {
@@ -751,7 +751,7 @@ impl Drop for OverlayWin {
 }
 
 // ---------------------------------------------------------------------------
-// Fuentes y texto (ab_glyph)
+// Fonts and text (ab_glyph)
 // ---------------------------------------------------------------------------
 
 impl Fonts {
@@ -829,7 +829,7 @@ fn fit_text(font: &FontArc, size: f32, text: &str, max_w: f32) -> String {
     out
 }
 
-/// Dibuja texto antialiasing directamente sobre el pixmap premultiplicado RGBA.
+/// Draws antialiased text directly onto the premultiplied RGBA pixmap.
 fn draw_text(
     pix: &mut Pixmap,
     font: &FontArc,
@@ -883,7 +883,7 @@ fn draw_text(
 }
 
 // ---------------------------------------------------------------------------
-// Dibujo (tiny-skia)
+// Drawing (tiny-skia)
 // ---------------------------------------------------------------------------
 
 fn col(r: u8, g: u8, b: u8, a: u8) -> Color {
@@ -971,7 +971,7 @@ fn stroke_circle(pix: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color, width
 }
 
 fn cursor_path(tip_x: f32, tip_y: f32, s: f32) -> Option<Path> {
-    // Flecha clásica apuntando arriba-izquierda; la punta cae exactamente en (tip_x, tip_y).
+    // Classic arrow pointing up-left; the tip lands exactly at (tip_x, tip_y).
     const PTS: [(f32, f32); 7] = [
         (0.0, 0.0),
         (0.0, 21.0),
@@ -1039,7 +1039,7 @@ fn local_hms() -> String {
 }
 
 fn pill_info(bold: Option<&FontArc>, source: &str, s: f32) -> (f32, f32, f32, f32, f32, f32) {
-    let label = format!("{source} está controlando tu PC");
+    let label = format!("{source} is controlling your PC");
     let label_size = 16.0 * s;
     let label_w = bold
         .map(|f| text_width(f, label_size, &label))
@@ -1076,7 +1076,7 @@ fn draw_pill(
     pill_y: f32,
     s: f32,
 ) {
-    let label = format!("{source} está controlando tu PC");
+    let label = format!("{source} is controlling your PC");
     let (pill_w, pill_h, pad_x, dot_r, gap, label_size) = pill_info(bold, source, s);
 
     fill_rounded(
@@ -1151,15 +1151,15 @@ fn render_overlay(
     let regular = fonts.regular.as_ref().or(fonts.bold.as_ref());
 
     if let Some(r) = focus {
-        // --- Zona de interés: el contorno azul y la etiqueta rodean SOLO la región capturada ---
+        // --- Area of interest: the blue outline and label surround ONLY the captured region ---
         let s = monitor_scale_at(win, r.x + r.w / 2.0, r.y + r.h / 2.0);
         draw_outline(pix, r.x, r.y, r.w, r.h, s);
         let (pill_w, pill_h, ..) = pill_info(bold, source, s);
         let vw = win.width as f32;
         let vh = win.height as f32;
         let pill_x = (r.x + (r.w - pill_w) / 2.0).clamp(6.0, (vw - pill_w - 6.0).max(6.0));
-        // Etiqueta dentro de la región, pegada al borde superior (como en los monitores).
-        // Si la región es demasiado pequeña, se coloca encima o debajo de ella.
+        // Label inside the region, hugging the top edge (as on monitors).
+        // If the region is too small, it is placed above or below it.
         let mut pill_y = r.y + 12.0 * s;
         if r.h < pill_h + 24.0 * s {
             let above = r.y - pill_h - 8.0 * s;
@@ -1171,7 +1171,7 @@ fn render_overlay(
         }
         draw_pill(pix, bold, source, pill_x, pill_y, s);
     } else {
-        // --- Sin zona de interés: contorno y etiqueta en todos los monitores ---
+        // --- No area of interest: outline and label on all monitors ---
         for m in &win.monitors {
             let s = m.scale;
             draw_outline(pix, m.x as f32, m.y as f32, m.w as f32, m.h as f32, s);
@@ -1182,8 +1182,8 @@ fn render_overlay(
         }
     }
 
-    // --- Panel de últimas acciones: monitor primario arriba al centro; si la zona de interés
-    // lo taparía, se mueve abajo al centro. ---
+    // --- Recent actions panel: primary monitor top-center; if the area of interest
+    // would cover it, it moves to bottom-center. ---
     if let Some(pm) = win
         .monitors
         .iter()
@@ -1212,7 +1212,7 @@ fn render_overlay(
         draw_log_panel(pix, bold, regular, pm, s, log_y, actions);
     }
 
-    // --- Ondas de click ---
+    // --- Click ripples ---
     for rp in ripples {
         let elapsed_ms = now.saturating_duration_since(rp.start).as_secs_f32() * 1000.0;
         let t = (elapsed_ms / RIPPLE_MS).clamp(0.0, 1.0);
@@ -1230,7 +1230,7 @@ fn render_overlay(
         }
     }
 
-    // --- Cursor celeste ---
+    // --- Sky-blue cursor ---
     if let Some(c) = cursor {
         let elapsed_ms = now.saturating_duration_since(c.shown).as_secs_f32() * 1000.0;
         let alpha = if elapsed_ms <= CURSOR_FADE_START_MS {
@@ -1266,7 +1266,7 @@ fn draw_log_panel(
     panel_y: f32,
     actions: &VecDeque<LogEntry>,
 ) {
-    let title = "ÚLTIMAS ACCIONES";
+    let title = "RECENT ACTIONS";
     let title_size = 10.5 * s;
     let row_size = 12.8 * s;
     let time_size = 11.0 * s;
@@ -1332,7 +1332,7 @@ fn draw_log_panel(
                 panel_x + pad,
                 text_baseline(f, row_size, row_y + row_h / 2.0),
                 [148, 163, 184, 225],
-                "Sin acciones todavía",
+                "No actions yet",
             );
         }
         return;

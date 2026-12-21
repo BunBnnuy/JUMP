@@ -1,4 +1,4 @@
-# secrets — nunca commitear
+# Never commit secrets
 .env
 .env.*
 !.env.example
@@ -7,7 +7,7 @@
 /target
 **/*.rs.bk
 
-# runtime / artefactos de JUPM (capturas, logs, caché)
+# JUMP runtime files (screenshots, logs, cache)
 /.jump/
 *.log
 

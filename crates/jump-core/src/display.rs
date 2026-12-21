@@ -25,7 +25,7 @@ struct RawMonitor {
     dpi: u32,
 }
 
-/// Rectángulo del escritorio virtual completo en píxeles físicos.
+/// Rectangle of the full virtual desktop in physical pixels.
 pub fn virtual_screen() -> Rect {
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -112,7 +112,7 @@ fn display_device_name(device: &[u16; 32]) -> String {
     }
 }
 
-/// Enumera monitores físicos; el primario queda primero (index 0).
+/// Enumerates physical monitors; the primary comes first (index 0).
 pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
     let mut raw: Vec<RawMonitor> = Vec::new();
     unsafe {
@@ -162,8 +162,8 @@ pub fn primary_monitor(monitors: &[MonitorInfo]) -> Option<&MonitorInfo> {
         .or_else(|| monitors.first())
 }
 
-/// Resuelve la región física de pantalla a capturar.
-/// Prioridad: `region` explícita > `monitor` > primario.
+/// Resolves the physical screen region to capture.
+/// Priority: explicit `region` > `monitor` > primary.
 pub fn resolve_capture_region(
     opts: &ScreenshotOpts,
     monitors: &[MonitorInfo],
@@ -182,7 +182,7 @@ pub fn resolve_capture_region(
                 region.width, region.height, region.x, region.y, vs.width, vs.height, vs.x, vs.y
             ))
         })?;
-        // Detecta si la región cae dentro de un solo monitor (informativo).
+        // Detects whether the region falls within a single monitor (informational).
         let mon = monitors
             .iter()
             .find(|m| {

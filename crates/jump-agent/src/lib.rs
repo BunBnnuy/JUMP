@@ -1,7 +1,7 @@
-//! Harness de agente JUPM: bucle de tool-calling contra la API OpenAI-compatible de OpenCode.
+//! JUMP agent harness: tool-calling loop against OpenCode's OpenAI-compatible API.
 //!
-//! Usa exactamente el mismo contrato `execute` / `help` que el servidor MCP, pero ejecutando
-//! in-process para pruebas rápidas de modelos de computer use.
+//! Uses exactly the same `execute` / `help` contract as the MCP server, but runs
+//! in-process for quick testing of computer-use models.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -27,16 +27,16 @@ pub struct AgentConfig {
     pub model: String,
     pub max_steps: u32,
     pub timeout_ms: Option<u64>,
-    /// Cuántas imágenes (capturas) mantener como máximo en el historial enviado al modelo.
+    /// Maximum number of images (screenshots) to keep in the history sent to the model.
     pub keep_images: usize,
     pub runs_dir: PathBuf,
     pub max_tokens: Option<u32>,
-    /// Esfuerzo de razonamiento opcional (p. ej. "low", "medium", "high"); None = default del modelo.
+    /// Optional reasoning effort (e.g. "low", "medium", "high"); None = model default.
     pub reasoning_effort: Option<String>,
 }
 
-/// Carga `.env` buscando desde el directorio actual hacia arriba (como dotenv, sin sobrescribir
-/// variables de proceso). Devuelve el mapa de valores definidos en el archivo.
+/// Loads `.env` by searching upward from the current directory (like dotenv, without overwriting
+/// process variables). Returns the map of values defined in the file.
 fn load_dotenv_file() -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Ok(mut dir) = std::env::current_dir() else {
@@ -59,9 +59,9 @@ fn load_dotenv_file() -> HashMap<String, String> {
     map
 }
 
-/// Lee la configuración del proyecto: primero `.env` (tiene prioridad sobre el entorno heredado,
-/// que puede traer otra OPENCODE_API_KEY de otro harness), luego variables de entorno.
-/// Claves: OPENCODE_BASE_URL, OPENCODE_API_KEY, JUMP_AGENT_MODEL (default `deepseek-v4.1-flash-fast`).
+/// Reads project configuration: first `.env` (it takes precedence over the inherited environment,
+/// which may bring another OPENCODE_API_KEY from another harness), then environment variables.
+/// Keys: OPENCODE_BASE_URL, OPENCODE_API_KEY, JUMP_AGENT_MODEL (default `deepseek-v4.1-flash-fast`).
 pub fn config_value(file_map: &HashMap<String, String>, key: &str) -> Option<String> {
     file_map
         .get(key)
@@ -145,7 +145,7 @@ struct RunLog {
 }
 
 fn system_prompt() -> String {
-    r#"You are JUPM, an autonomous computer-use agent controlling a real Windows 11 desktop through the `execute` tool (CodeMode).
+    r#"You are JUMP, an autonomous computer-use agent controlling a real Windows 11 desktop through the `execute` tool (CodeMode).
 
 How it works:
 - `execute({ code, timeoutMs? })` runs JavaScript in a sandbox with a global `jump` API. Top-level `await` works. Return a string (or JSON value) at the end.
@@ -169,8 +169,8 @@ Quick API reference (use help() for full details):
 - jump.screenshot({window?, monitor?, region?, quality?, maxWidth?, attach?}) -> {width, height, screen, window, backend, ...}; region is relative to window when window is given
 - jump.uia.tree({window?, role?, name?, value?, interactiveOnly?, includeText?, enabled?, focused?, maxElements?}) -> {window, count, elements}; jump.uia.query(opts) / jump.uia.find(target); jump.uia.setValue(id, text, {pattern?}); jump.uia.click(id); jump.uia.invoke(id, {pattern?}); jump.uia.fill(label, text, {window?}); jump.uia.clickText(text, {window?, role?, exact?, index?})
 - jump.click(x, y, {button?, count?, modifiers?, screen?}); jump.move(x, y, opts); jump.drag(from, to, opts); jump.scroll(x, y, dy, dx, opts)
-- jump.press("ctrl+shift+t"); jump.type("texto", {method?, delayMs?}); jump.keyDown(key); jump.keyUp(key)
-- jump.windows() / jump.windows("texto") / jump.windows({app?, title?, any?, id?}) -> [WindowInfo]; jump.focus(id | "app or title" | {app, title, any, id}); jump.launch(app, {args?, cwd?, waitForWindow?, timeoutMs?})
+- jump.press("ctrl+shift+t"); jump.type("text", {method?, delayMs?}); jump.keyDown(key); jump.keyUp(key)
+- jump.windows() / jump.windows("text") / jump.windows({app?, title?, any?, id?}) -> [WindowInfo]; jump.focus(id | "app or title" | {app, title, any, id}); jump.launch(app, {args?, cwd?, waitForWindow?, timeoutMs?})
 - jump.waitForWindow(selector, {timeoutMs?, pollMs?}); jump.waitForWindowClosed(selector); jump.waitForFocus(selector); jump.waitForElement(target, opts); jump.waitForValue(target, value, opts); jump.actAndVerify(actionFn, {expect?, ...}); jump.observe(actionFn, opts) / jump.mark() + jump.waitForChange({since, timeoutMs?}); jump.wait(ms)
 - jump.flows.list() / jump.flows.save(name, code, {description}) / jump.flows.run(name, args) / jump.flows.read(name) / jump.flows.remove(name)
 - jump.apps(query?) -> {apps, count, total}; jump.state(); jump.monitors(); jump.clipboard.read(); jump.clipboard.write(text)
@@ -183,7 +183,7 @@ fn tools_json() -> Value {
             "type": "function",
             "function": {
                 "name": "execute",
-                "description": "Run JavaScript in the JUPM CodeMode sandbox (QuickJS) with the global `jump` API to control a real Windows desktop. Top-level await works. Return a concise string at the end. Screenshots attached with jump.screenshot() are included as images in the tool result.",
+                "description": "Run JavaScript in the JUMP CodeMode sandbox (QuickJS) with the global `jump` API to control a real Windows desktop. Top-level await works. Return a concise string at the end. Screenshots attached with jump.screenshot() are included as images in the tool result.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -204,7 +204,7 @@ fn tools_json() -> Value {
             "type": "function",
             "function": {
                 "name": "help",
-                "description": "Return the full JUPM `jump.*` CodeMode API reference (signatures, options, examples).",
+                "description": "Return the full JUMP `jump.*` CodeMode API reference (signatures, options, examples).",
                 "parameters": {
                     "type": "object",
                     "properties": {},
@@ -268,7 +268,7 @@ impl RunCtx {
     }
 }
 
-/// Ejecuta una tarea de computer use con el modelo configurado y devuelve el resultado + métricas.
+/// Runs a computer-use task with the configured model and returns the result + metrics.
 pub async fn run_task(
     controller: Arc<Controller>,
     task: &str,
@@ -306,7 +306,7 @@ pub async fn run_task(
     let mut api_error: Option<String> = None;
 
     for step in 1..=cfg.max_steps {
-        // --- Llamada al modelo ---
+        // --- Model call ---
         let mut body = json!({
             "model": cfg.model,
             "messages": messages,
@@ -412,7 +412,7 @@ pub async fn run_task(
             .pointer("/opencode/list_cost")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
-        // En el plan Go `cost` es 0 y el valor informativo está en `opencode.list_cost`.
+        // On the Go plan, `cost` is 0 and the informational value is in `opencode.list_cost`.
         rctx.cost_usd += if direct_cost > 0.0 {
             direct_cost
         } else {
@@ -446,12 +446,12 @@ pub async fn run_task(
             .unwrap_or_default();
 
         if tool_calls.is_empty() {
-            // Respuesta final del modelo.
+            // Model's final response.
             final_text = content.trim().to_string();
             ok = api_error.is_none() && finish_reason.as_deref() != Some("length");
             if !ok && final_text.is_empty() {
                 final_text = format!(
-                    "El modelo terminó sin respuesta final (finish_reason={:?}).",
+                    "The model finished without a final response (finish_reason={:?}).",
                     finish_reason
                 );
             }
@@ -468,21 +468,21 @@ pub async fn run_task(
             break;
         }
 
-        // Guardar el mensaje del asistente (sin reasoning_content) con sus tool_calls.
+        // Save the assistant message (without reasoning_content) with its tool_calls.
         let mut assistant_msg = json!({
             "role": "assistant",
             "content": if content.is_empty() { Value::Null } else { Value::String(content.clone()) },
             "tool_calls": tool_calls
         });
         if let Some(reasoning) = message.get("reasoning_content").and_then(Value::as_str) {
-            // Algunos proveedores esperan de vuelta reasoning_content en el mismo turno; lo incluimos si vino.
+            // Some providers expect reasoning_content back in the same turn; include it if it was provided.
             if !reasoning.is_empty() {
                 assistant_msg["reasoning_content"] = Value::String(reasoning.to_string());
             }
         }
         messages.push(assistant_msg);
 
-        // --- Ejecutar cada tool call ---
+        // --- Run each tool call ---
         for (call_idx, tc) in tool_calls.iter().enumerate() {
             let call_id = tc
                 .get("id")
@@ -633,7 +633,7 @@ pub async fn run_task(
                 rctx.step_logs.push(log);
             }
 
-            // Construir mensaje `tool`: texto + imágenes inline (formato verificado con OpenCode).
+            // Build `tool` message: text + inline images (format verified with OpenCode).
             let tool_content: Value = if image_parts.is_empty() {
                 Value::String(tool_text)
             } else {
@@ -648,12 +648,12 @@ pub async fn run_task(
             }));
         }
 
-        // Mantener solo las últimas `keep_images` capturas en el historial.
+        // Keep only the last `keep_images` screenshots in the history.
         prune_images(&mut messages, cfg.keep_images);
 
         if step == cfg.max_steps {
             final_text = format!(
-                "Se alcanzó el límite de {} pasos sin respuesta final del modelo.",
+                "Reached the limit of {} steps without a final response from the model.",
                 cfg.max_steps
             );
             print_line(&cfg, &format!("step {step} | max steps reached"));
@@ -661,15 +661,15 @@ pub async fn run_task(
     }
 
     if let Some(err) = &api_error {
-        final_text = format!("Error de API: {err}");
+        final_text = format!("API error: {err}");
         ok = false;
     }
     if final_text.is_empty() && ok {
         ok = false;
-        final_text = "El modelo no produjo respuesta final.".to_string();
+        final_text = "The model did not produce a final response.".to_string();
     }
 
-    // Guardar log de la ejecución (sin base64 de imágenes).
+    // Save the run log (without image base64).
     let log = RunLog {
         task: task.to_string(),
         model: cfg.model.clone(),
@@ -706,7 +706,7 @@ pub async fn run_task(
     })
 }
 
-/// Reemplaza las imágenes más antiguas del historial por una nota de texto.
+/// Replaces the oldest images in the history with a text note.
 fn prune_images(messages: &mut [Value], keep_images: usize) {
     let mut slots: Vec<(usize, usize)> = Vec::new();
     for (mi, m) in messages.iter().enumerate() {
@@ -741,14 +741,14 @@ fn prune_images(messages: &mut [Value], keep_images: usize) {
         if removed_any {
             new_parts.push(json!({
                 "type": "text",
-                "text": "[Anterior captura omitida para ahorrar contexto; usa la captura más reciente.]"
+                "text": "[Previous screenshot omitted to save context; use the most recent screenshot.]"
             }));
             m["content"] = Value::Array(new_parts);
         }
     }
 }
 
-/// Lista modelos disponibles en el endpoint (GET /models) usando la clave del `.env`.
+/// Lists models available at the endpoint (GET /models) using the `.env` key.
 pub async fn list_models(base_url: &str, api_key: &str) -> anyhow::Result<Vec<String>> {
     let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
     let url = format!("{}/models", base_url.trim_end_matches('/'));

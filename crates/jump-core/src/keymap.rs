@@ -2,7 +2,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtual
 
 use crate::error::{JumError, Result};
 
-/// Definición física de una tecla: virtual key + scancode (Set 1) + flag extendida.
+/// Physical definition of a key: virtual key + scancode (Set 1) + extended flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyDef {
     pub vk: u16,
@@ -24,7 +24,7 @@ impl KeyDef {
     }
 }
 
-/// Escancode desde la tabla del layout activo (para letras, dígitos y F-keys).
+/// Scancode from the active layout table (for letters, digits, and F-keys).
 fn from_vk(vk: u16) -> Result<KeyDef> {
     let raw = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
     let scan = (raw & 0xFF) as u16;
@@ -61,18 +61,18 @@ pub fn tab_key() -> KeyDef {
     k(0x09, 0x0F, false)
 }
 
-/// Resuelve un nombre de tecla (o modificador) a su definición física.
+/// Resolves a key (or modifier) name to its physical definition.
 pub fn resolve_key(token: &str) -> Result<KeyDef> {
     let key = token.trim().to_lowercase();
     if key.is_empty() {
         return Err(JumError::invalid("empty key name"));
     }
     if key == "+" || key == "plus" {
-        // "plus" se traduce a Shift + OEM_PLUS por el parser de combos.
+        // "plus" is translated to Shift + OEM_PLUS by the combo parser.
         return Ok(k(0xBB, 0x0D, false));
     }
     let explicit: Option<KeyDef> = match key.as_str() {
-        // Modificadores
+        // Modifiers
         "ctrl" | "control" | "lctrl" | "leftctrl" => Some(k(0xA2, 0x1D, false)),
         "rctrl" | "rightctrl" => Some(k(0xA3, 0x1D, true)),
         "shift" | "lshift" | "leftshift" => Some(k(0xA0, 0x2A, false)),
@@ -83,7 +83,7 @@ pub fn resolve_key(token: &str) -> Result<KeyDef> {
             Some(k(0x5B, 0x5B, true))
         }
         "rwin" | "rightwin" => Some(k(0x5C, 0x5C, true)),
-        // Edición / navegación
+        // Editing / navigation
         "enter" | "return" => Some(k(0x0D, 0x1C, false)),
         "numpadenter" => Some(k(0x0D, 0x1C, true)),
         "esc" | "escape" => Some(k(0x1B, 0x01, false)),
@@ -100,13 +100,13 @@ pub fn resolve_key(token: &str) -> Result<KeyDef> {
         "down" | "arrowdown" => Some(k(0x28, 0x50, true)),
         "left" | "arrowleft" => Some(k(0x25, 0x4B, true)),
         "right" | "arrowright" => Some(k(0x27, 0x4D, true)),
-        // Toggles / especiales
+        // Toggles / special keys
         "capslock" | "caps" => Some(k(0x14, 0x3A, false)),
         "numlock" => Some(k(0x90, 0x45, false)),
         "scrolllock" => Some(k(0x91, 0x46, false)),
         "printscreen" | "prtsc" | "prtscr" => Some(k(0x2C, 0x37, true)),
         "menu" | "apps" | "contextmenu" => Some(k(0x5D, 0x5D, true)),
-        // Simbólicos OEM (layout US; los atajos con Ctrl/Alt suelen ser independientes del layout)
+        // OEM symbolic keys (US layout; Ctrl/Alt shortcuts are usually layout-independent)
         "minus" | "-" => Some(k(0xBD, 0x0C, false)),
         "equal" | "equals" | "=" => Some(k(0xBB, 0x0D, false)),
         "comma" | "," => Some(k(0xBC, 0x33, false)),
@@ -159,14 +159,14 @@ pub fn resolve_key(token: &str) -> Result<KeyDef> {
     )))
 }
 
-/// Combinación ya analizada: modificadores (en orden) + tecla principal.
+/// Parsed combination: modifiers (in order) + main key.
 #[derive(Debug, Clone)]
 pub struct Combo {
     pub modifiers: Vec<KeyDef>,
     pub main: KeyDef,
 }
 
-/// Analiza combos tipo "ctrl+shift+t", "alt+f4", "win+r", "ctrl+plus", "enter".
+/// Parses combos like "ctrl+shift+t", "alt+f4", "win+r", "ctrl+plus", "enter".
 pub fn parse_combo(combo: &str) -> Result<Combo> {
     let trimmed = combo.trim();
     if trimmed.is_empty() {
@@ -224,7 +224,7 @@ pub fn parse_combo(combo: &str) -> Result<Combo> {
     })
 }
 
-/// Resuelve una tecla individual que no sea el alias "plus" (para keyDown/keyUp).
+/// Resolves a single key other than the "plus" alias (for keyDown/keyUp).
 pub fn resolve_single_key(token: &str) -> Result<KeyDef> {
     let t = token.trim();
     if t.eq_ignore_ascii_case("plus") || t == "+" {

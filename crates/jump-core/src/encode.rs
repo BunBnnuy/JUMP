@@ -12,13 +12,13 @@ pub struct EncodedFrame {
     pub resize_ms: f64,
 }
 
-/// BGRA → RGB, reescala (si `max_width > 0` y la imagen es más ancha) y codifica en JPEG.
+/// BGRA → RGB, resizes (if `max_width > 0` and the image is wider) and encodes as JPEG.
 pub fn encode_jpeg(frame: &RawFrame, quality: u8, max_width: u32) -> Result<EncodedFrame> {
     let quality = quality.clamp(1, 100);
     let src_w = frame.width;
     let src_h = frame.height;
 
-    // 1) BGRA → RGB empaquetado.
+    // 1) BGRA → packed RGB.
     let mut rgb = vec![0u8; (src_w as usize) * (src_h as usize) * 3];
     for (src, dst) in frame.bgra.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
         dst[0] = src[2];
@@ -26,7 +26,7 @@ pub fn encode_jpeg(frame: &RawFrame, quality: u8, max_width: u32) -> Result<Enco
         dst[2] = src[0];
     }
 
-    // 2) Reescalado opcional.
+    // 2) Optional resize.
     let resize_start = std::time::Instant::now();
     let (pixels, out_w, out_h) = if max_width > 0 && src_w > max_width {
         let new_w = max_width.max(1);

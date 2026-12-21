@@ -99,7 +99,7 @@ fn should_skip(name: &str) -> bool {
     BAD.iter().any(|b| n.contains(b))
 }
 
-/// Resuelve un acceso directo (.lnk) usando COM IShellLinkW + IPersistFile.
+/// Resolves a shortcut (.lnk) using COM IShellLinkW + IPersistFile.
 fn resolve_lnk(path: &Path) -> Option<(String, String)> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -121,8 +121,8 @@ fn resolve_lnk(path: &Path) -> Option<(String, String)> {
     }
 }
 
-/// Enumera apps empaquetadas (UWP/MSIX) vía `Get-StartApps` de PowerShell (una sola vez, cacheado).
-/// Solo se incluyen entradas con AUMID real (`...!App`), que son las que lanza `shell:AppsFolder`.
+/// Enumerates packaged apps (UWP/MSIX) via PowerShell's `Get-StartApps` (once, cached).
+/// Only entries with a real AUMID (`...!App`) are included, which are the ones launched by `shell:AppsFolder`.
 fn scan_uwp_apps() -> Vec<AppInfo> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -192,7 +192,7 @@ fn scan_uwp_apps() -> Vec<AppInfo> {
 }
 
 fn scan_start_menu() -> Vec<AppInfo> {
-    // Get-StartApps (PowerShell) tarda ~1s; se ejecuta en paralelo con el escaneo COM de .lnk.
+    // Get-StartApps (PowerShell) takes ~1s; it runs in parallel with the COM scan of .lnk files.
     let uwp_handle = std::thread::spawn(scan_uwp_apps);
 
     let init =
@@ -269,12 +269,12 @@ fn scan_start_menu() -> Vec<AppInfo> {
 }
 
 // ---------------------------------------------------------------------------
-// Caché en disco del índice del Menú Inicio (evita el escaneo COM/PowerShell de ~1-2 s
-// en cada arranque del servidor MCP).
+// On-disk cache of the Start Menu index (avoids the ~1-2 s COM/PowerShell scan
+// on each MCP server startup).
 // ---------------------------------------------------------------------------
 
 const DISK_CACHE_VERSION: u32 = 1;
-/// TTL del índice en disco; `refresh:true` / `jump apps --refresh` fuerza reescaneo.
+/// TTL of the on-disk index; `refresh:true` / `jump apps --refresh` forces a rescan.
 const DISK_CACHE_TTL_SECS: u64 = 12 * 3600;
 
 #[derive(Serialize, Deserialize)]
@@ -344,7 +344,7 @@ fn save_disk_cache(apps: &[AppInfo]) {
     }
 }
 
-/// Lista base del menú de inicio (cacheada en memoria y en disco). `refresh` fuerza reescanear.
+/// Base Start Menu list (cached in memory and on disk). `refresh` forces a rescan.
 pub fn startmenu_apps(refresh: bool) -> Vec<AppInfo> {
     let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
     if refresh || guard.is_none() {
@@ -364,17 +364,17 @@ pub fn startmenu_apps(refresh: bool) -> Vec<AppInfo> {
     guard.clone().unwrap_or_default()
 }
 
-/// Precalienta el índice del Menú Inicio (memoria desde disco o escaneo si no hay caché).
-/// Pensado para lanzarse en un hilo en segundo plano al arrancar el servidor MCP/agente.
+/// Prewarms the Start Menu index (from disk into memory, or scans if there is no cache).
+/// Intended to be launched in a background thread when the MCP server/agent starts.
 pub fn prewarm() {
     let _ = startmenu_apps(false);
 }
 
-/// Devuelve la ruta del caché en disco (informativo para `jump doctor`).
+/// Returns the on-disk cache path (informational for `jump doctor`).
 pub fn disk_cache_info() -> String {
     match apps_cache_path() {
         Some(p) => p.to_string_lossy().to_string(),
-        None => "(sin ruta)".to_string(),
+        None => "(no path)".to_string(),
     }
 }
 
@@ -408,7 +408,7 @@ fn running_apps() -> Result<RunningApps> {
     Ok(RunningApps { exes, paths })
 }
 
-/// Lista apps del Menú Inicio + apps en ejecución, con flags `running`; filtro opcional por subcadena.
+/// Lists Start Menu apps + running apps, with `running` flags; optional substring filter.
 pub fn list_apps(query: Option<&str>, refresh: bool) -> Result<AppsResult> {
     let started = Instant::now();
     let mut base = startmenu_apps(refresh);
@@ -433,7 +433,7 @@ pub fn list_apps(query: Option<&str>, refresh: bool) -> Result<AppsResult> {
         }
     }
 
-    // Apps en ejecución que no corresponden a ningún acceso directo del menú de inicio.
+    // Running apps that do not correspond to any Start Menu shortcut.
     let mut extra: Vec<AppInfo> = Vec::new();
     for (exe, path) in &running.paths {
         if matched_exes.contains(exe) {
@@ -480,7 +480,7 @@ pub fn list_apps(query: Option<&str>, refresh: bool) -> Result<AppsResult> {
         .filter(matches)
         .chain(extra.into_iter().filter(matches))
         .collect();
-    // En ejecución primero, luego alfabético.
+    // Running first, then alphabetical.
     apps.sort_by(|a, b| {
         b.running
             .cmp(&a.running)
@@ -496,14 +496,14 @@ pub fn list_apps(query: Option<&str>, refresh: bool) -> Result<AppsResult> {
     })
 }
 
-/// Resultado de resolver qué lanzar para `jump.launch(app, ...)`.
+/// Result of resolving what to launch for `jump.launch(app, ...)`.
 pub struct LaunchTarget {
     pub resolved: String,
     pub args: Option<String>,
 }
 
-/// Resuelve un nombre de app (p. ej. "Notepad", "chrome.exe", "calculadora") contra el índice
-/// del Menú Inicio; si no hay coincidencia, devuelve el texto tal cual para que ShellExecute lo resuelva.
+/// Resolves an app name (e.g. "Notepad", "chrome.exe", "calculator") against the Start Menu
+/// index; if there is no match, returns the text as-is so ShellExecute can resolve it.
 pub fn resolve_launch_target(app: &str, user_args: Option<&str>) -> LaunchTarget {
     let q = app.trim().to_lowercase();
     let direct =
@@ -534,7 +534,7 @@ pub fn resolve_launch_target(app: &str, user_args: Option<&str>) -> LaunchTarget
             || target_stem == q_no_exe
             || alias_exact
         {
-            Some(0) // exacto
+            Some(0) // exact
         } else if target_stem == q_no_exe || name.starts_with(&q_no_exe) {
             Some(1)
         } else if name.contains(&q_no_exe) || target_stem.contains(&q_no_exe) {
@@ -562,14 +562,14 @@ pub fn resolve_launch_target(app: &str, user_args: Option<&str>) -> LaunchTarget
             (false, None) => Some(base_args),
             (false, Some(u)) => Some(format!("{base_args} {u}")),
         };
-        // Si es .lnk y no hacen falta args extra, lanzar el .lnk directamente conserva icono/args/verb.
+        // If it is a .lnk and no extra args are needed, launching the .lnk directly preserves icon/args/verb.
         if launch_is_lnk && user_args.is_none() {
             return LaunchTarget {
                 resolved: app_info.launch.clone(),
                 args: None,
             };
         }
-        // Si es .lnk pero hay args extra y conocemos el target, lanzar el target con args combinados.
+        // If it is a .lnk but there are extra args and we know the target, launch the target with combined args.
         if launch_is_lnk {
             if let Some(target) = &app_info.target {
                 return LaunchTarget {
@@ -594,7 +594,7 @@ pub fn resolve_launch_target(app: &str, user_args: Option<&str>) -> LaunchTarget
     }
 }
 
-/// Alias de búsqueda bilingües (el SO puede estar en español y el modelo pedir nombres en inglés).
+/// Bilingual search aliases (the OS may be in Spanish and the model may ask for names in English).
 fn app_aliases(a: &AppInfo) -> &'static str {
     let key = format!(
         "{} {} {}",

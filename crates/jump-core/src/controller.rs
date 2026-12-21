@@ -17,13 +17,13 @@ use crate::windowing;
 const GRID_W: usize = 128;
 const GRID_H: usize = 72;
 
-/// Controlador síncrono de JUPM: captura, input, ventanas, apps, estado y esperas.
-/// Es barato de clonar y seguro de compartir entre hilos (`Send + Sync`).
+/// Synchronous JUMP controller: capture, input, windows, apps, state, and waits.
+/// It is cheap to clone and safe to share across threads (`Send + Sync`).
 #[derive(Debug, Clone, Default)]
 pub struct Controller;
 
 impl Controller {
-    /// Activa Per-Monitor V2 DPI awareness (idempotente).
+    /// Enables Per-Monitor V2 DPI awareness (idempotent).
     pub fn new() -> Result<Self> {
         let _ = dpi::ensure_dpi_awareness();
         Ok(Self)
@@ -106,9 +106,9 @@ impl Controller {
         capture::cursor_pos()
     }
 
-    // --- Ratón ---
+    // --- Mouse ---
     pub fn click(&self, x: i32, y: i32, opts: &ClickOpts) -> Result<()> {
-        // Indicador visual: cursor celeste + onda en el punto del click.
+        // Visual indicator: sky-blue cursor + ripple at the click point.
         crate::overlay::show_cursor(x, y, true);
         input::click(x, y, opts)
     }
@@ -125,7 +125,7 @@ impl Controller {
         input::scroll(x, y, dy, dx)
     }
 
-    // --- Teclado ---
+    // --- Keyboard ---
     pub fn press(&self, combo: &str, opts: &PressOpts) -> Result<()> {
         input::press(combo, opts)
     }
@@ -142,7 +142,7 @@ impl Controller {
         input::type_text(text, opts)
     }
 
-    // --- Ventanas / apps ---
+    // --- Windows / apps ---
     pub fn windows(&self) -> Result<Vec<WindowInfo>> {
         windowing::list_windows()
     }
@@ -187,7 +187,7 @@ impl Controller {
         apps::list_apps(query, refresh)
     }
 
-    // --- Portapapeles ---
+    // --- Clipboard ---
     pub fn clipboard_read(&self) -> Result<String> {
         clipboard::read_text()
     }
@@ -196,7 +196,7 @@ impl Controller {
         clipboard::write_text(text)
     }
 
-    // --- Esperas ---
+    // --- Waits ---
     fn resolve_watch_region(opts: &WaitChangeOpts) -> Result<Rect> {
         let monitors = display::list_monitors()?;
         let so = ScreenshotOpts {
@@ -208,15 +208,15 @@ impl Controller {
         Ok(region)
     }
 
-    /// Guarda una muestra de pantalla (rejilla 128x72) para comparar cambios posteriores con
-    /// `wait_for_change_since`. Útil para capturar la línea base antes de una acción.
+    /// Saves a screen sample (128x72 grid) to compare later changes against
+    /// `wait_for_change_since`. Useful for capturing the baseline before an action.
     pub fn mark(&self, opts: &WaitChangeOpts) -> Result<ScreenMark> {
         let region = Self::resolve_watch_region(opts)?;
         let grid = sample_grid(region)?;
         Ok(ScreenMark { region, grid })
     }
 
-    /// Espera cambios de pantalla comparando contra una marca previa.
+    /// Waits for screen changes by comparing against a previous mark.
     pub fn wait_for_change_since(
         &self,
         mark: &ScreenMark,
@@ -225,8 +225,8 @@ impl Controller {
     ) -> Result<WaitChangeResult> {
         let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(5000).clamp(1, 600_000));
         let interval_ms = opts.interval_ms.unwrap_or(50).clamp(15, 2_000);
-        // 0.0004 ≈ 4 celdas de la rejilla 128x72: ignora parpadeo del caret (1-2 celdas) y detecta
-        // cambios de texto/controles pequeños. Para cambios de una sola celda usar 0.0001.
+        // 0.0004 ≈ 4 cells of the 128x72 grid: ignores caret blinking (1-2 cells) and detects
+        // small text/control changes. For single-cell changes use 0.0001.
         let threshold = opts.threshold.unwrap_or(0.0004).clamp(0.0, 1.0);
         let pixel_delta = opts.pixel_delta.unwrap_or(16).min(255) as i32;
         let region = mark.region;
@@ -258,7 +258,7 @@ impl Controller {
         }
     }
 
-    /// Toma la línea base ahora y espera hasta que la pantalla cambie respecto a ella.
+    /// Takes the baseline now and waits until the screen changes relative to it.
     pub fn wait_for_change(
         &self,
         opts: &WaitChangeOpts,
@@ -269,7 +269,7 @@ impl Controller {
     }
 }
 
-/// Muestra de pantalla guardada por `Controller::mark`.
+/// Screen sample saved by `Controller::mark`.
 #[derive(Debug, Clone)]
 pub struct ScreenMark {
     pub region: Rect,
@@ -293,8 +293,8 @@ fn changed_ratio(base: &[[u8; 3]], cur: &[[u8; 3]], pixel_delta: i32) -> f64 {
     }
 }
 
-/// Muestrea la región en una rejilla fija 128x72 promediando todos los píxeles RGB de cada celda.
-/// El promedio por celda pequeña (~12 px) detecta cambios de texto/scroll que un muestreo disperso pierde.
+/// Samples the region on a fixed 128x72 grid by averaging all RGB pixels in each cell.
+/// Averaging per small cell (~12 px) detects text/scroll changes that sparse sampling misses.
 fn sample_grid(region: Rect) -> Result<Vec<[u8; 3]>> {
     let (frame, _) = capture::capture_frame(region, false)?;
     let fw = frame.width as usize;

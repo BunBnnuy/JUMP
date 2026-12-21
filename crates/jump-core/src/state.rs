@@ -69,7 +69,7 @@ fn idle_seconds() -> f64 {
     }
 }
 
-/// Estado compacto del sistema: monitores, cursor, ventana activa, idle, elevación y memoria.
+/// Compact system state: monitors, cursor, active window, idle, elevation, and memory.
 pub fn system_state() -> Result<SystemState> {
     let monitors = display::list_monitors()?;
     let wins = windowing::list_windows()?;

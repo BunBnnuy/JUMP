@@ -41,8 +41,8 @@ fn send_inputs(inputs: &[INPUT]) -> Result<()> {
 }
 
 fn key_input(def: KeyDef, up: bool) -> INPUT {
-    // Se envían wVk + wScan sin KEYEVENTF_SCANCODE: es la forma más compatible con
-    // apps WinUI/TSF (Notepad, etc.). El scancode viaja igualmente en el lParam.
+    // wVk + wScan are sent without KEYEVENTF_SCANCODE: this is the most compatible form with
+    // WinUI/TSF apps (Notepad, etc.). The scancode still travels in lParam.
     let mut flags = if def.extended {
         KEYEVENTF_EXTENDEDKEY
     } else {
@@ -101,10 +101,10 @@ fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> I
 }
 
 // ---------------------------------------------------------------------------
-// Teclado
+// Keyboard
 // ---------------------------------------------------------------------------
 
-/// Pulsa una combinación completa (modificadores abajo → principal abajo/arriba → modificadores arriba).
+/// Presses a complete combination (modifiers down → main down/up → modifiers up).
 pub fn press_combo_raw(combo: &Combo, hold_ms: u64, gap_ms: u64) -> Result<()> {
     let mods = &combo.modifiers;
     if !mods.is_empty() {
@@ -188,7 +188,7 @@ fn send_unicode_events(events: &[INPUT], delay_ms: u64, char_breaks: &[usize]) -
     Ok(())
 }
 
-/// Escribe texto usando eventos Unicode (independiente del layout), con Enter/Tab reales.
+/// Types text using Unicode events (layout-independent), with real Enter/Tab.
 pub fn type_unicode(text: &str, delay_ms: u64) -> Result<()> {
     let mut events: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
     let mut breaks: Vec<usize> = Vec::new();
@@ -227,14 +227,14 @@ pub fn type_unicode(text: &str, delay_ms: u64) -> Result<()> {
     send_unicode_events(&events, delay_ms, &breaks)
 }
 
-/// Escribe texto pegando desde el portapapeles (rápido y fiable para textos largos).
+/// Types text by pasting from the clipboard (fast and reliable for long texts).
 pub fn type_paste(text: &str, restore_clipboard: bool) -> Result<()> {
     let previous = if restore_clipboard {
         clipboard::read_text().ok()
     } else {
         None
     };
-    // Los controles Win32 esperan CRLF al pegar texto multilínea (Notepad normaliza, WinForms no).
+    // Win32 controls expect CRLF when pasting multiline text (Notepad normalizes, WinForms does not).
     let normalized = text
         .replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -264,12 +264,12 @@ pub fn type_text(text: &str, opts: &TypeOpts) -> Result<()> {
         .to_lowercase();
     let restore = opts.restore_clipboard.unwrap_or(false);
     match method.as_str() {
-        // Tipeo carácter a carácter con paquetes Unicode. 12 ms por defecto: más lento que
-        // ráfaga pero fiable en apps WinUI/TSF (Notepad pierde caracteres por debajo de ~8 ms).
+        // Character-by-character typing with Unicode packets. 12 ms default: slower than
+        // bursts but reliable in WinUI/TSF apps (Notepad loses characters below ~8 ms).
         "unicode" | "keys" => type_unicode(text, opts.delay_ms.unwrap_or(12).min(5_000)),
         "paste" | "clipboard" => type_paste(text, restore),
-        // auto: pegar por portapapeles (rápido y exacto en la gran mayoría de apps).
-        // Si se especifica delayMs, se usa tipeo Unicode con ese retardo.
+        // auto: paste via clipboard (fast and exact in the vast majority of apps).
+        // If delayMs is specified, Unicode typing with that delay is used.
         "auto" => match opts.delay_ms {
             Some(delay) => type_unicode(text, delay.min(5_000)),
             None => type_paste(text, restore),
@@ -281,7 +281,7 @@ pub fn type_text(text: &str, opts: &TypeOpts) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Ratón
+// Mouse
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,7 +344,7 @@ fn send_button(btn: Button, down: bool) -> Result<()> {
     send_inputs(&[input])
 }
 
-/// Mueve el cursor en coordenadas físicas de pantalla.
+/// Moves the cursor in physical screen coordinates.
 pub fn move_mouse(x: i32, y: i32, opts: &MoveOpts) -> Result<()> {
     let duration = opts.duration_ms.unwrap_or(0).min(10_000);
     if duration == 0 {
@@ -363,7 +363,7 @@ pub fn move_mouse(x: i32, y: i32, opts: &MoveOpts) -> Result<()> {
     set_cursor(x, y)
 }
 
-/// Click en coordenadas físicas de pantalla (soporta botón, doble/triple click y modificadores).
+/// Clicks at physical screen coordinates (supports button, double/triple click, and modifiers).
 pub fn click(x: i32, y: i32, opts: &ClickOpts) -> Result<()> {
     let btn = Button::parse(opts.button.as_deref())?;
     let count = opts.count.unwrap_or(1).clamp(1, 5);
@@ -401,7 +401,7 @@ pub fn click(x: i32, y: i32, opts: &ClickOpts) -> Result<()> {
     result
 }
 
-/// Arrastra desde `from` hasta `to` (coordenadas físicas) con pasos intermedios.
+/// Drags from `from` to `to` (physical coordinates) with intermediate steps.
 pub fn drag(from: (i32, i32), to: (i32, i32), opts: &DragOpts) -> Result<()> {
     let btn = Button::parse(opts.button.as_deref())?;
     let steps = opts.steps.unwrap_or(12).clamp(1, 200) as i32;
@@ -439,7 +439,7 @@ pub fn drag(from: (i32, i32), to: (i32, i32), opts: &DragOpts) -> Result<()> {
     result
 }
 
-/// Rueda del ratón: `dy` > 0 hacia arriba, `dx` > 0 hacia la derecha. Unidad = notch (WHEEL_DELTA).
+/// Mouse wheel: `dy` > 0 up, `dx` > 0 right. Unit = notch (WHEEL_DELTA).
 pub fn scroll(x: Option<i32>, y: Option<i32>, dy: i32, dx: i32) -> Result<()> {
     if let (Some(x), Some(y)) = (x, y) {
         set_cursor(x, y)?;
@@ -457,7 +457,7 @@ pub fn scroll(x: Option<i32>, y: Option<i32>, dy: i32, dx: i32) -> Result<()> {
     send_inputs(&events)
 }
 
-/// Movimiento relativo (útil para juegos o controles que esperan movimiento crudo).
+/// Relative movement (useful for games or controls that expect raw movement).
 pub fn move_relative(dx: i32, dy: i32) -> Result<()> {
     send_inputs(&[mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE)])
 }

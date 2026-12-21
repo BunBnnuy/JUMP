@@ -1,4 +1,4 @@
-//! JUPM core: control nativo de Windows (captura, input, ventanas, apps, estado).
+//! JUMP core: native Windows control (capture, input, windows, apps, state).
 
 pub mod apps;
 pub mod capture;

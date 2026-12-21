@@ -15,17 +15,17 @@ use jump_agent::{AgentConfig, list_models, run_task};
 use jump_codemode::{HELP_TEXT, RunOptions, run_script};
 use jump_core::{Controller, overlay};
 
-const EXECUTE_DESCRIPTION: &str = "Execute JavaScript in the JUPM CodeMode sandbox (QuickJS) with the global `jump` API to control a real Windows desktop: batch a whole flow (launch, wait, inspect, fill, click, verify) in one call, then return a concise string/JSON. Top-level `await` works. Prefer `jump.uia.tree({window, role?, name?, interactiveOnly?})` + `jump.uia.click/setValue/fill/clickText/find` to locate and act on fields/buttons without screenshots, and `jump.screenshot({window, region?})` to capture only the window/area you need. Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`; `jump.launch(app, {waitForWindow})` combines launch+wait. Saved reusable flows live in `jump.flows.list/run/save`. Attached screenshots are returned as images in order. Coordinates for jump.click/move/drag/scroll are pixels of the last attached screenshot; pass {screen:true} for physical screen pixels. Call `help` for the complete API reference. Limits: 30 s timeout by default, 8 attached screenshots per call.";
+const EXECUTE_DESCRIPTION: &str = "Execute JavaScript in the JUMP CodeMode sandbox (QuickJS) with the global `jump` API to control a real Windows desktop: batch a whole flow (launch, wait, inspect, fill, click, verify) in one call, then return a concise string/JSON. Top-level `await` works. Prefer `jump.uia.tree({window, role?, name?, interactiveOnly?})` + `jump.uia.click/setValue/fill/clickText/find` to locate and act on fields/buttons without screenshots, and `jump.screenshot({window, region?})` to capture only the window/area you need. Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`; `jump.launch(app, {waitForWindow})` combines launch+wait. Saved reusable flows live in `jump.flows.list/run/save`. Attached screenshots are returned as images in order. Coordinates for jump.click/move/drag/scroll are pixels of the last attached screenshot; pass {screen:true} for physical screen pixels. Call `help` for the complete API reference. Limits: 30 s timeout by default, 8 attached screenshots per call.";
 
-const HELP_DESCRIPTION: &str = "Return the full JUPM CodeMode API reference for the global `jump` object: capture, mouse, keyboard, windows, apps, state, clipboard, UIA filters/helpers, conditional waits, saved flows, options and examples.";
+const HELP_DESCRIPTION: &str = "Return the full JUMP CodeMode API reference for the global `jump` object: capture, mouse, keyboard, windows, apps, state, clipboard, UIA filters/helpers, conditional waits, saved flows, options and examples.";
 
-const SERVER_INSTRUCTIONS: &str = "JUPM (Just Use My PC) provides CodeMode computer use for Windows. Call `execute` with JavaScript that uses the global `jump` API to perform actions and capture screenshots; call `help` for the full API reference. Batch a complete flow per `execute` call. Prefer text over pixels: use `jump.uia.tree({window, role?, name?, interactiveOnly?})` / `jump.uia.find` + `jump.uia.click/setValue/fill/clickText` to locate and act on inputs/buttons without screenshots, and capture only the window or sub-region you need with `jump.screenshot({window, region?})`. Coordinates default to the pixel space of the last attached screenshot (use {screen:true} for physical pixels). Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`, `jump.observe`; `jump.launch(app, {waitForWindow})` combines launch+wait. Keep output concise, attach only screenshots you must see, and reuse saved recipes with `jump.flows`. The desktop UI may be in Spanish.";
+const SERVER_INSTRUCTIONS: &str = "JUMP (Just Use My PC) provides CodeMode computer use for Windows. Call `execute` with JavaScript that uses the global `jump` API to perform actions and capture screenshots; call `help` for the full API reference. Batch a complete flow per `execute` call. Prefer text over pixels: use `jump.uia.tree({window, role?, name?, interactiveOnly?})` / `jump.uia.find` + `jump.uia.click/setValue/fill/clickText` to locate and act on inputs/buttons without screenshots, and capture only the window or sub-region you need with `jump.screenshot({window, region?})`. Coordinates default to the pixel space of the last attached screenshot (use {screen:true} for physical pixels). Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`, `jump.observe`; `jump.launch(app, {waitForWindow})` combines launch+wait. Keep output concise, attach only screenshots you must see, and reuse saved recipes with `jump.flows`. The desktop UI may be in Spanish.";
 
 #[derive(Parser, Debug)]
 #[command(
     name = "jump",
     version,
-    about = "JUPM — Just Use My PC: fast CodeMode computer-use MCP server for Windows"
+    about = "JUMP — Just Use My PC: fast CodeMode computer-use MCP server for Windows"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -75,7 +75,7 @@ enum Cmd {
     Doctor,
     /// List chat models available at the configured OpenCode endpoint.
     Models,
-    /// Search installed/running apps using the JUPM index.
+    /// Search installed/running apps using the JUMP index.
     Apps {
         /// Optional substring query.
         query: Option<String>,
@@ -120,8 +120,8 @@ impl JumpServer {
         context: RequestContext<RoleServer>,
         Parameters(req): Parameters<ExecuteReq>,
     ) -> CallToolResult {
-        // Refresca la etiqueta del overlay con el nombre del cliente MCP en cada llamada
-        // (funciona con cualquier versión de protocolo, incluso si no llega notifications/initialized).
+        // Refreshes the overlay label with the MCP client name on every call
+        // (works with any protocol version, even if notifications/initialized does not arrive).
         apply_source_from_client_info(context.client_info());
         let opts = RunOptions::with_timeout_ms(req.timeout_ms);
         let controller = self.controller.clone();
@@ -160,7 +160,7 @@ impl ServerHandler for JumpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
                 Implementation::new("jump", env!("CARGO_PKG_VERSION"))
-                    .with_title("JUPM — Just Use My PC")
+                    .with_title("JUMP — Just Use My PC")
                     .with_description("CodeMode computer-use MCP server for Windows"),
             )
             .with_instructions(SERVER_INSTRUCTIONS)
@@ -171,7 +171,7 @@ impl ServerHandler for JumpServer {
         context: NotificationContext<RoleServer>,
     ) -> impl std::future::Future<Output = ()> + MaybeSendFuture + '_ {
         async move {
-            // La etiqueta del overlay muestra el nombre del cliente MCP (p. ej. «OpenCode»).
+            // The overlay label shows the MCP client name (e.g. "OpenCode").
             apply_source_from_client_info(
                 context
                     .peer
@@ -189,12 +189,12 @@ fn env_source_override() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Nombre de app de origen por defecto (JUMP_SOURCE_APP tiene prioridad).
+/// Default source app name (JUMP_SOURCE_APP takes precedence).
 fn initial_source(default: &str) -> String {
     env_source_override().unwrap_or_else(|| default.to_string())
 }
 
-/// Actualiza la etiqueta del overlay con el `clientInfo` del cliente MCP (p. ej. «OpenCode»).
+/// Updates the overlay label with the MCP client's `clientInfo` (e.g. "OpenCode").
 fn apply_source_from_client_info(client: Option<Implementation>) {
     if env_source_override().is_some() {
         return;
@@ -258,11 +258,11 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn cmd_mcp() -> anyhow::Result<()> {
-    // Overlay indicador en pantalla (borde azul + etiqueta + cursor celeste + últimas 3 acciones).
-    // Se desactiva con JUMP_OVERLAY=0. La etiqueta se actualiza al recibir clientInfo en initialize.
+    // On-screen indicator overlay (blue border + label + cyan cursor + last 3 actions).
+    // Disabled with JUMP_OVERLAY=0. The label updates when clientInfo is received in initialize.
     overlay::enable(&initial_source("JUMP"));
-    // Precalienta en segundo plano el índice del Menú Inicio (caché en disco/memoria) para que
-    // el primer jump.launch() no pague el escaneo COM/PowerShell.
+    // Prewarms the Start Menu index in the background (disk/memory cache) so that
+    // the first jump.launch() does not pay for the COM/PowerShell scan.
     std::thread::spawn(jump_core::apps::prewarm);
     let server = JumpServer::new()?;
     let service = server
@@ -323,7 +323,7 @@ fn cmd_repl() -> anyhow::Result<()> {
     std::thread::spawn(jump_core::apps::prewarm);
     let controller = Arc::new(Controller::new()?);
     if std::io::stdin().is_terminal() {
-        println!("JUPM REPL — JavaScript con `jump.*` (una línea por script; `exit` para salir).");
+        println!("JUMP REPL — JavaScript with `jump.*` (one line per script; `exit` to quit).");
         loop {
             print!("jump> ");
             std::io::stdout().flush().ok();
@@ -394,7 +394,7 @@ async fn cmd_agent(
     std::thread::spawn(jump_core::apps::prewarm);
     let controller = Arc::new(Controller::new()?);
     println!(
-        "JUPM agent | model={} | maxSteps={} | keepImages={} | reasoning={}",
+        "JUMP agent | model={} | maxSteps={} | keepImages={} | reasoning={}",
         cfg.model,
         cfg.max_steps,
         cfg.keep_images,
@@ -439,7 +439,7 @@ async fn cmd_models() -> anyhow::Result<()> {
 
 async fn cmd_doctor() -> anyhow::Result<()> {
     use jump_core::ScreenshotOpts;
-    println!("JUPM doctor {}", env!("CARGO_PKG_VERSION"));
+    println!("JUMP doctor {}", env!("CARGO_PKG_VERSION"));
     let c = Controller::new()?;
     println!("dpi: {:?}", c.dpi_init());
 
@@ -519,7 +519,7 @@ async fn cmd_doctor() -> anyhow::Result<()> {
         std::fs::create_dir_all(&dir).ok();
         let path = dir.join("doctor.jpg");
         std::fs::write(&path, &shot.bytes)?;
-        println!("  última captura guardada en {}", path.display());
+        println!("  last screenshot saved to {}", path.display());
     }
 
     let t = Instant::now();
@@ -560,7 +560,7 @@ async fn cmd_doctor() -> anyhow::Result<()> {
     let clip = c.clipboard_read().unwrap_or_default();
     println!("clipboard text: {} chars", clip.chars().count());
 
-    // Conectividad OpenCode (si hay .env / variables)
+    // OpenCode connectivity (if .env / variables are present)
     match AgentConfig::from_env() {
         Ok(cfg) => {
             let t = Instant::now();
@@ -593,17 +593,17 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// Benchmarks genéricos (sin apps concretas): mide captura, UIA, ventanas, índice de apps,
-/// esperas por condición, flujos y sobrecarga del sandbox. Guarda `.jump/bench/latest.json`.
+/// Generic benchmarks (no specific apps): measures capture, UIA, windows, apps index,
+/// conditional waits, flows, and sandbox overhead. Saves `.jump/bench/latest.json`.
 fn cmd_bench(runs: u32, json_only: bool) -> anyhow::Result<()> {
     use jump_core::{Rect, ScreenshotOpts, UiaFilter, WindowSelector};
     let runs = runs.clamp(1, 50);
     let c = Arc::new(Controller::new()?);
     let mut lines: Vec<String> = Vec::new();
     let mut report = serde_json::Map::new();
-    lines.push(format!("JUPM bench (runs={runs})"));
+    lines.push(format!("JUMP bench (runs={runs})"));
 
-    // 1) Sobrecarga del sandbox QuickJS + puente host (script trivial).
+    // 1) QuickJS sandbox + host bridge overhead (trivial script).
     let mut vals = Vec::new();
     let mut ok_all = true;
     for _ in 0..runs {
@@ -626,7 +626,7 @@ fn cmd_bench(runs: u32, json_only: bool) -> anyhow::Result<()> {
         serde_json::json!({ "minMs": round2(min), "medianMs": round2(med), "avgMs": round2(avg), "ok": ok_all }),
     );
 
-    // 2) state() y windows().
+    // 2) state() and windows().
     let mut vals = Vec::new();
     for _ in 0..runs {
         let t = Instant::now();
@@ -658,7 +658,7 @@ fn cmd_bench(runs: u32, json_only: bool) -> anyhow::Result<()> {
         serde_json::json!({ "minMs": round2(min), "medianMs": round2(med), "avgMs": round2(avg), "count": win_count }),
     );
 
-    // 3) Índice de apps (memoria/disco; la primera llamada de la sesión puede escanear).
+    // 3) Apps index (memory/disk; the first call in the session may scan).
     let t = Instant::now();
     let apps = c.apps(None, false)?;
     let apps_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -675,7 +675,7 @@ fn cmd_bench(runs: u32, json_only: bool) -> anyhow::Result<()> {
         serde_json::json!({ "firstMs": round2(apps_ms), "cachedMs": round2(apps_warm_ms), "total": apps.total, "cachePath": cache_info, "sampleMatches": apps_warm.count }),
     );
 
-    // 4) Captura: pantalla completa (monitor primario), región pequeña y ventana en primer plano.
+    // 4) Capture: full screen (primary monitor), small region, and foreground window.
     let mut cap = Vec::new();
     let mut enc = Vec::new();
     let mut tot = Vec::new();
@@ -756,7 +756,7 @@ fn cmd_bench(runs: u32, json_only: bool) -> anyhow::Result<()> {
         }
     }
 
-    // 5) UIA: árbol del foreground, lookup cacheado por id, waitForElement, waitForWindow.
+    // 5) UIA: foreground tree, cached lookup by id, waitForElement, waitForWindow.
     if let Some(fg) = state.foreground.clone() {
         if !fg.minimized {
             let filter = UiaFilter {
@@ -824,7 +824,7 @@ fn cmd_bench(runs: u32, json_only: bool) -> anyhow::Result<()> {
         }
     }
 
-    // 6) Flujos guardados (list).
+    // 6) Saved flows (list).
     let out = run_script(
         c.clone(),
         "const l = await jump.flows.list(); return l.length + ' flows';".to_string(),
@@ -840,7 +840,7 @@ fn cmd_bench(runs: u32, json_only: bool) -> anyhow::Result<()> {
         serde_json::json!({ "scriptMs": round2(out.timings.total_ms), "ok": out.ok, "result": out.result_text }),
     );
 
-    // Guardar reporte JSON.
+    // Save JSON report.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

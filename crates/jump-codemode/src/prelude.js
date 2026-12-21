@@ -2,7 +2,7 @@
   'use strict';
   const raw = globalThis.__jump_host_call;
   delete globalThis.__jump_host_call;
-  if (typeof raw !== 'function') throw new Error('JUPM host bridge missing');
+  if (typeof raw !== 'function') throw new Error('JUMP host bridge missing');
 
   function call(method, args) {
     const res = JSON.parse(raw(method, JSON.stringify(args === undefined ? null : args)));
@@ -138,7 +138,7 @@
     return f;
   }
 
-  // Consulta UIA (una sola pasada). Soporta RegExp en `name`/`value` filtrando en JS.
+  // UIA query (single pass). Supports RegExp in `name`/`value` by filtering in JS.
   async function uiaQueryInternal(o) {
     const winRef = o.window;
     const filter = pickFilter(o);
@@ -156,7 +156,7 @@
     return { window: res.window, elements: els, count: els.length, total: res.count, elapsedMs: res.elapsedMs };
   }
 
-  // Polling de una condición UIA: `predicate(els)` devuelve el elemento que cumple (o null).
+  // Polling for a UIA condition: `predicate(els)` returns the matching element (or null).
   async function pollUia(winRef, filter, predicate, timeoutMs, pollMs) {
     const start = Date.now();
     for (;;) {
@@ -195,15 +195,15 @@
   }
 
   const jump = {
-    // Captura: adjunta la imagen al resultado (attach:true por defecto) y devuelve metadatos.
-    // window: id | "texto" | /regex/ | {id,app,title,any} → captura solo esa ventana (region relativa a ella).
+    // Capture: attaches the image to the result (attach:true by default) and returns metadata.
+    // window: id | "text" | /regex/ | {id,app,title,any} → captures only that window (region relative to it).
     screenshot: async function (opts) {
       const o = Object.assign({}, opt(opts));
       if (o.window !== undefined && o.window !== null) o.window = await resolveWindowRef(o.window);
       return call('screenshot', o);
     },
 
-    // Ratón: x,y en píxeles de la última captura adjunta; pasa {screen:true} para píxeles físicos.
+    // Mouse: x,y in pixels of the last attached screenshot; pass {screen:true} for physical pixels.
     move: async function (x, y, opts) {
       return call('move', { x: Number(x), y: Number(y), opts: opt(opts) });
     },
@@ -230,7 +230,7 @@
       });
     },
 
-    // Teclado.
+    // Keyboard.
     press: async function (combo, opts) {
       return call('press', { combo: str(combo), opts: opt(opts) });
     },
@@ -240,14 +240,14 @@
       return call('type', { text: str(text), opts: opt(opts) });
     },
 
-    // Ventanas y apps. windows("texto" | /regex/ | {app,title,any,id}) — los campos de texto admiten regex.
+    // Windows and apps. windows("text" | /regex/ | {app,title,any,id}) — text fields accept regex.
     windows: async function (filter) { return windowsFiltered(filter); },
     focus: async function (target) {
       const r = await resolveWindowRef(target);
       return call('focus', { target: r });
     },
     // launch(app, {args?, cwd?, waitForWindow?, timeoutMs?, pollMs?}):
-    // si se pasa waitForWindow, espera esa ventana tras lanzar y devuelve {found, window, waitedMs}.
+    // if waitForWindow is passed, waits for that window after launching and returns {found, window, waitedMs}.
     launch: async function (app, opts) {
       const o = Object.assign({}, opt(opts));
       const waitSel = o.waitForWindow;
@@ -277,7 +277,7 @@
         await sleep(Math.max(1, Math.min(poll, timeout - elapsed)));
       }
     },
-    // Espera a que TODAS las ventanas que cumplen el selector al inicio se hayan cerrado.
+    // Waits for ALL windows matching the selector at the start to have closed.
     waitForWindowClosed: async function (target, opts) {
       const o = opt(opts);
       const timeout = delayMs(o.timeoutMs, 8000);
@@ -298,7 +298,7 @@
         }
       }
     },
-    // Espera a que la ventana que cumple el selector sea la ventana en primer plano.
+    // Waits for the window matching the selector to be the foreground window.
     waitForFocus: async function (target, opts) {
       const o = opt(opts);
       const timeout = delayMs(o.timeoutMs, 5000);
@@ -318,10 +318,10 @@
       }
     },
 
-    // --- Esperas por condición sobre UIA (sin capturas) ---
+    // --- Conditional waits on UIA (no screenshots) ---
     // waitForElement(target, opts?) — target: {window?, role?, name?, value?, equals?, contains?,
-    //   enabled?, focused?, interactiveOnly?, includeText?, timeoutMs?, pollMs?} o un selector de ventana.
-    // name/value admiten string (subcadena / valor) o RegExp. Devuelve {found, window, elapsedMs}.
+    //   enabled?, focused?, interactiveOnly?, includeText?, timeoutMs?, pollMs?} or a window selector.
+    // name/value accept a string (substring / value) or RegExp. Returns {found, window, elapsedMs}.
     waitForElement: async function (target, opts) {
       const o = Object.assign({}, opt(opts));
       if (typeof target === 'number' || typeof target === 'string' || target instanceof RegExp) o.window = target;
@@ -340,8 +340,8 @@
       } : function () { return true; };
       return pollUia(o.window, filter, pred, timeoutMs, pollMs);
     },
-    // waitForValue(target, value, opts?) o waitForValue({window?, role?, name?, equals?|contains?|value?, ...}):
-    // espera a que el campo localizado tenga el valor indicado (string exacto, RegExp o contains:true).
+    // waitForValue(target, value, opts?) or waitForValue({window?, role?, name?, equals?|contains?|value?, ...}):
+    // waits for the located field to have the specified value (exact string, RegExp, or contains:true).
     waitForValue: async function (target, value, opts) {
       const o = Object.assign({}, opt(opts));
       if (typeof target === 'number' || typeof target === 'string' || target instanceof RegExp) o.window = target;
@@ -375,8 +375,8 @@
       return pollUia(o.window, filter, pred, timeoutMs, pollMs);
     },
 
-    // mark guarda una muestra de pantalla; waitForChange({since: mark.id}) compara contra ella
-    // (detecta cambios inmediatos o tardíos). observe(action, opts) hace mark + action + espera.
+    // mark saves a screen sample; waitForChange({since: mark.id}) compares against it
+    // (detects immediate or delayed changes). observe(action, opts) does mark + action + wait.
     mark: async function (opts) { return call('mark', opt(opts)); },
     waitForChange: async function (opts) { return call('waitForChange', opt(opts)); },
     observe: async function (action, opts) {
@@ -385,13 +385,13 @@
       await action();
       return call('waitForChange', Object.assign({}, o, { since: m.id }));
     },
-    // actAndVerify(action, opts): ejecuta action (fn async) y verifica el efecto observable.
-    // expect: "change" (defecto; cambio visual en region/window/monitor), "element" (aparece elemento UIA),
-    //   "value" (campo UIA con equals/contains/value), "window" (aparece ventana target/window),
-    //   "windowClosed" (se cierra la ventana), "focus" (queda en primer plano).
+    // actAndVerify(action, opts): runs action (async fn) and verifies the observable effect.
+    // expect: "change" (default; visual change in region/window/monitor), "element" (UIA element appears),
+    //   "value" (UIA field with equals/contains/value), "window" (window from target/window appears),
+    //   "windowClosed" (the window closes), "focus" (it becomes foreground).
     // opts: window?, region?, monitor?, role?, name?, equals?, contains?, value?, target?, timeoutMs?,
-    //   pollMs?, intervalMs?, threshold?, pixelDelta?, retries? (reintenta action si no se verificó),
-    //   retryDelayMs?. Devuelve {verified, expect, elapsedMs, attempts, action, detail}.
+    //   pollMs?, intervalMs?, threshold?, pixelDelta?, retries? (retries action if not verified),
+    //   retryDelayMs?. Returns {verified, expect, elapsedMs, attempts, action, detail}.
     actAndVerify: async function (action, opts) {
       if (typeof action !== 'function') throw new Error('actAndVerify(action, opts): action must be a function');
       const o = opt(opts);
@@ -481,7 +481,7 @@
     },
     wait: async function (ms) { return sleep(ms); },
 
-    // Estado / utilidades.
+    // State / utilities.
     state: async function () { return call('state', {}); },
     monitors: async function () { return call('monitors', {}); },
     apps: async function (query, opts) {
@@ -490,7 +490,7 @@
       }
       return call('apps', opt(query));
     },
-    // UI Automation: descubre campos/botones (nombre, valor, rect) sin capturas; interactúa por id.
+    // UI Automation: discovers fields/buttons (name, value, rect) without screenshots; interacts by id.
     uia: {
       // tree({window?, role?, name?, value?, equals?, contains?, interactiveOnly?, includeText?,
       //        enabled?, focused?, maxElements?}) -> {window, count, elements}
@@ -512,7 +512,7 @@
         if (valueRe) els = els.filter(function (e) { return reTest((e.value === undefined || e.value === null) ? '' : e.value, valueRe); });
         return { window: res.window, count: els.length, elements: els };
       },
-      // query(opts) -> {window, elements, count, total, elapsedMs} (todos los que cumplen el filtro).
+      // query(opts) -> {window, elements, count, total, elapsedMs} (all that match the filter).
       query: async function (opts) { return uiaQueryInternal(opt(opts)); },
       // find(target, opts?) -> {found: element|null, window, count, elapsedMs}
       find: async function (target, opts) {
@@ -522,7 +522,7 @@
         const res = await uiaQueryInternal(o);
         return { found: res.elements.length ? res.elements[0] : null, window: res.window, count: res.count, elapsedMs: res.elapsedMs };
       },
-      // clickText(text, {window?, role?, exact?, index?, pattern?}) — busca por nombre y hace click.
+      // clickText(text, {window?, role?, exact?, index?, pattern?}) — searches by name and clicks.
       clickText: async function (text, opts) {
         const o = Object.assign({}, opt(opts));
         const q = {};
@@ -548,8 +548,8 @@
         else await call('uia.click', { id: el.id });
         return { clicked: el, name: el.name, role: el.role, count: cands.length };
       },
-      // fill(label, value, {window?, pattern?}) — asocia una etiqueta visible con su campo más cercano
-      // (misma fila a la derecha, debajo alineado o a la izquierda) y escribe el valor.
+      // fill(label, value, {window?, pattern?}) — associates a visible label with its nearest field
+      // (same row to the right, aligned below, or to the left) and writes the value.
       fill: async function (label, value, opts) {
         const o = Object.assign({}, opt(opts));
         let w = null;
@@ -571,8 +571,8 @@
         return call('uia.setValue', { id: Number(id), value: str(value), pattern: !!o.pattern });
       }
     },
-    // Flujos guardados (recetas JS reutilizables) en .jump/flows/<name>.js (o JUMP_FLOWS_DIR).
-    // El cuerpo del flujo se ejecuta como `async (args) => { <código> }` con `jump`, `args`, `console` y `sleep`.
+    // Saved flows (reusable JS recipes) in .jump/flows/<name>.js (or JUMP_FLOWS_DIR).
+    // The flow body runs as `async (args) => { <code> }` with `jump`, `args`, `console`, and `sleep`.
     flows: {
       list: async function () { return call('flows.list', {}); },
       read: async function (name) { return call('flows.read', { name: str(name) }); },
@@ -598,6 +598,6 @@
   jump.uia.waitForValue = jump.waitForValue;
   globalThis.jump = Object.freeze(jump);
   globalThis.sleep = jump.wait;
-  // help() también está disponible directamente dentro del script (devuelve la referencia de la API).
+  // help() is also available directly inside the script (returns the API reference).
   globalThis.help = function () { return call('help', {}); };
 })();

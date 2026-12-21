@@ -4,7 +4,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
-/// Resultado de intentar activar Per-Monitor V2 DPI awareness en este proceso.
+/// Result of attempting to enable Per-Monitor V2 DPI awareness in this process.
 #[derive(Debug, Clone, Copy)]
 pub struct DpiInit {
     pub aware_v2: bool,
@@ -13,8 +13,8 @@ pub struct DpiInit {
 
 static DPI_INIT: OnceLock<DpiInit> = OnceLock::new();
 
-/// Activa Per-Monitor V2 DPI awareness una sola vez por proceso.
-/// Si ya estaba fijado (p. ej. por manifest), devuelve el error sin fallar.
+/// Enables Per-Monitor V2 DPI awareness once per process.
+/// If it was already set (e.g. by manifest), returns the error without failing.
 pub fn ensure_dpi_awareness() -> DpiInit {
     *DPI_INIT.get_or_init(|| unsafe {
         match SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) {

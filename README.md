@@ -1,6 +1,6 @@
 ![JUMP · Windows MCP](docs/assets/banner.png)
 
-# JUMP · Desktop control for Windows
+# JUMP — Just Use My Pc
 
 <img src="docs/assets/jump.png" align="right" width="112" alt="The JUMP mascot, a computer with bunny ears">
 
@@ -8,7 +8,7 @@ JUMP connects an AI agent to your Windows desktop through the Model Context Prot
 
 **Working MVP** · Windows 10/11 x64 · Rust · QuickJS · MCP over stdio
 
-[Installation](#installation) · [JavaScript API](crates/jump-codemode/src/help.md) · [Technical guide (Spanish)](docs/GUIA.md) · [Roadmap](#roadmap)
+[Installation](#installation) · [JavaScript API](crates/jump-codemode/src/help.md) · [Technical guide](docs/GUIDE.md) · [Roadmap](#roadmap)
 
 ## Installation
 
@@ -34,7 +34,7 @@ Configure your MCP client to launch the executable with the `mcp` argument. Repl
 }
 ```
 
-The [configuration guide (Spanish)](docs/GUIA.md#usar-como-servidor-mcp) includes examples for OpenCode, Claude Desktop, and Codex.
+The [configuration guide](docs/GUIDE.md#using-jump-as-an-mcp-server) includes examples for OpenCode, Claude Desktop, and Codex.
 
 ## Your first query
 
@@ -78,7 +78,7 @@ Development focuses on the MCP server. The optional commands for testing with ex
 
 ## Documentation
 
-- [Technical guide and auxiliary commands (Spanish)](docs/GUIA.md)
+- [Technical guide and auxiliary commands](docs/GUIDE.md)
 - [CodeMode API reference](crates/jump-codemode/src/help.md)
-- [MVP security audit (Spanish)](docs/AUDITORIA-SEGURIDAD.md)
-- [Original technical plan (Spanish)](docs/PLAN.md) · Historical context. This README summarizes the current scope.
+- [MVP security audit](docs/SECURITY-AUDIT.md)
+- [Original technical plan](docs/PLAN.md) · Historical context. This README summarizes the current scope.

@@ -34,14 +34,14 @@ use windows::core::Interface;
 use crate::error::{JumError, Result, Win32Ext};
 use crate::types::Rect;
 
-/// Fotograma crudo en formato BGRA (top-down, 4 bytes por píxel).
+/// Raw frame in BGRA format (top-down, 4 bytes per pixel).
 pub struct RawFrame {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
 }
 
-/// Captura una región física de pantalla usando GDI BitBlt (con composición opcional del cursor).
+/// Captures a physical screen region using GDI BitBlt (with optional cursor compositing).
 pub fn capture_gdi(region: Rect, include_cursor: bool) -> Result<RawFrame> {
     if region.width <= 0 || region.height <= 0 {
         return Err(JumError::invalid(format!(
@@ -97,7 +97,7 @@ pub fn capture_gdi(region: Rect, include_cursor: bool) -> Result<RawFrame> {
             draw_cursor(mem_dc, region);
         }
 
-        // El bitmap no puede seguir seleccionado en el DC para GetDIBits.
+        // The bitmap must not remain selected in the DC for GetDIBits.
         SelectObject(mem_dc, old);
 
         let mut lines = 0i32;
@@ -154,7 +154,7 @@ pub fn capture_gdi(region: Rect, include_cursor: bool) -> Result<RawFrame> {
     })
 }
 
-/// Dibuja el cursor actual sobre el DC de memoria, si está visible y dentro de la región.
+/// Draws the current cursor onto the memory DC, if visible and inside the region.
 unsafe fn draw_cursor(mem_dc: HDC, region: Rect) {
     unsafe {
         let mut ci = CURSORINFO {
@@ -187,7 +187,7 @@ unsafe fn draw_cursor(mem_dc: HDC, region: Rect) {
     }
 }
 
-/// Posición actual del cursor en píxeles físicos.
+/// Current cursor position in physical pixels.
 pub fn cursor_pos() -> Result<(i32, i32)> {
     let mut p = POINT::default();
     unsafe { GetCursorPos(&mut p).ctx("GetCursorPos")? };
@@ -195,7 +195,7 @@ pub fn cursor_pos() -> Result<(i32, i32)> {
 }
 
 // ---------------------------------------------------------------------------
-// Captura con DXGI Desktop Duplication (con caché de fotograma y fallback a GDI)
+// DXGI Desktop Duplication capture (with frame cache and GDI fallback)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,8 +222,8 @@ fn capture_mode() -> CaptureMode {
     })
 }
 
-/// Captura una región usando DXGI Desktop Duplication si está disponible (y `JUMP_CAPTURE` no
-/// fuerza `gdi`); si falla en modo auto, cae a GDI BitBlt. Devuelve el fotograma y el backend.
+/// Captures a region using DXGI Desktop Duplication if available (and `JUMP_CAPTURE` does not
+/// force `gdi`); if it fails in auto mode, falls back to GDI BitBlt. Returns the frame and backend.
 pub fn capture_frame(region: Rect, include_cursor: bool) -> Result<(RawFrame, &'static str)> {
     match capture_mode() {
         CaptureMode::Gdi => Ok((capture_gdi(region, include_cursor)?, "gdi")),
@@ -244,7 +244,7 @@ struct DxgiOutput {
     height: u32,
     dupl: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
-    /// Último fotograma completo del monitor en BGRA empaquetado (top-down, stride = width*4).
+    /// Last full monitor frame in packed BGRA (top-down, stride = width*4).
     cached: Vec<u8>,
     valid: bool,
 }
@@ -253,7 +253,7 @@ struct DxgiState {
     device: Option<ID3D11Device>,
     context: Option<ID3D11DeviceContext>,
     outputs: Vec<DxgiOutput>,
-    /// Motivo si la inicialización falló (adaptador/sesión sin soporte): no reintentar.
+    /// Reason if initialization failed (adapter/session unsupported): do not retry.
     unavailable: Option<String>,
 }
 
@@ -312,7 +312,7 @@ fn create_dxgi_state(
             if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
                 && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED
             {
-                // Monitores rotados: el frame de duplicación viene sin rotar; usar GDI para ellos.
+                // Rotated monitors: the duplication frame comes unrotated; use GDI for them.
                 continue;
             }
             let Ok(output1) = output.cast::<IDXGIOutput1>() else {
@@ -419,7 +419,7 @@ fn dxgi_capture(region: Rect, include_cursor: bool) -> std::result::Result<RawFr
         refresh_output(&ctx, out)
     };
     if let Err(e) = refresh {
-        // ACCESS_LOST / cambio de resolución / bloqueo: reinicializar en la próxima llamada.
+        // ACCESS_LOST / resolution change / lock: reinitialize on the next call.
         st.device = None;
         st.context = None;
         st.outputs.clear();
@@ -427,8 +427,8 @@ fn dxgi_capture(region: Rect, include_cursor: bool) -> std::result::Result<RawFr
     }
     let out = &mut st.outputs[out_idx];
     if !out.valid {
-        // Aún no llegó ningún frame real de escritorio (solo frames de puntero): sembramos la caché
-        // con una captura GDI única del monitor completo. Los siguientes frames DXGI la sustituyen.
+        // No real desktop frame has arrived yet (only pointer frames): seed the cache
+        // with a single full-monitor GDI capture. Subsequent DXGI frames replace it.
         let full = capture_gdi(out.rect, false)
             .map_err(|e| format!("DXGI seed via GDI failed: {e}"))?;
         let expected = out.width as usize * out.height as usize * 4;
@@ -467,8 +467,8 @@ fn dxgi_capture(region: Rect, include_cursor: bool) -> std::result::Result<RawFr
     Ok(frame)
 }
 
-/// Adquiere el siguiente fotograma si lo hay (timeout 0) y actualiza `out.cached`.
-/// Si no hay cambios desde el último, conserva el fotograma cacheado.
+/// Acquires the next frame if available (timeout 0) and updates `out.cached`.
+/// If there have been no changes since the last one, keeps the cached frame.
 fn refresh_output(
     ctx: &ID3D11DeviceContext,
     out: &mut DxgiOutput,
@@ -480,7 +480,7 @@ fn refresh_output(
         match out.dupl.AcquireNextFrame(0, &mut info, &mut resource) {
             Ok(()) => acquired = true,
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                // Primer fotograma tras crear la duplicación: esperar brevemente una vez.
+                // First frame after creating the duplication: wait briefly once.
                 if !out.valid
                     && out
                         .dupl
@@ -510,8 +510,8 @@ fn refresh_output(
             return Ok(());
         }
         if info.LastPresentTime == 0 {
-            // Frame solo de actualización de puntero (típico en el primer AcquireNextFrame tras
-            // DuplicateOutput): la superficie de escritorio no es válida; conservamos la caché.
+            // Pointer-update-only frame (typical on the first AcquireNextFrame after
+            // DuplicateOutput): the desktop surface is invalid; keep the cache.
             let _ = out.dupl.ReleaseFrame();
             return Ok(());
         }
@@ -560,7 +560,7 @@ fn refresh_output(
 }
 
 // ---------------------------------------------------------------------------
-// Composición manual del cursor para el backend DXGI (GetCursorInfo + ICONINFO)
+// Manual cursor compositing for the DXGI backend (GetCursorInfo + ICONINFO)
 // ---------------------------------------------------------------------------
 
 unsafe fn bitmap_to_bgra(hbm: HBITMAP) -> Option<(i32, i32, Vec<u8>)> {
@@ -615,7 +615,7 @@ unsafe fn bitmap_to_bgra(hbm: HBITMAP) -> Option<(i32, i32, Vec<u8>)> {
     }
 }
 
-/// Dibuja el cursor actual sobre un fotograma BGRA (para capturas DXGI, que no incluyen cursor).
+/// Draws the current cursor onto a BGRA frame (for DXGI captures, which do not include the cursor).
 fn composite_cursor(bgra: &mut [u8], width: i32, _height: i32, region: Rect) {
     unsafe {
         let mut ci = CURSORINFO {
@@ -724,11 +724,11 @@ fn composite_cursor(bgra: &mut [u8], width: i32, _height: i32, region: Rect) {
                         }
                     }
                 } else {
-                    // Cursor monocromo: dst = (dst AND mascara) XOR mascara_inferior.
+                    // Monochrome cursor: dst = (dst AND mask) XOR bottom_mask.
                     let and_b = mask_bit(&mask, cx, cy, false);
                     let xor_b = mask_bit(&mask, cx, cy, true);
                     if and_b && !xor_b {
-                        // transparente: conservar destino
+                        // transparent: keep destination
                     } else if !and_b && !xor_b {
                         dst[0] = 0;
                         dst[1] = 0;

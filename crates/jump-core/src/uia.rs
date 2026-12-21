@@ -1,13 +1,13 @@
-//! Inspección ligera de UI Automation (UIA) para localizar campos/botones sin capturas de pantalla.
+//! Lightweight UI Automation (UIA) inspection to locate fields/buttons without screenshots.
 //!
-//! Devuelve una lista compacta de elementos interactivos (edit, button, combobox, checkbox, radio,
-//! tabitem, listitem, menuitem, dataitem, ...) y textos visibles, con su nombre, valor y rectángulo
-//! en píxeles físicos. Incluye:
-//! - deduplicación de controles espejo de WinForms (mismo rol + mismo rect) y filtrado de chrome
-//!   de ventana (Minimize/Maximize/Close...);
-//! - filtros por rol/nombre/valor/estado (`UiaFilter`);
-//! - caché del último snapshot para que `click`/`setValue`/`invoke` por id no re-ecorran el árbol;
-//! - `find_labeled_field` para asociar una etiqueta visible con su campo editable más cercano.
+//! Returns a compact list of interactive elements (edit, button, combobox, checkbox, radio,
+//! tabitem, listitem, menuitem, dataitem, ...) and visible texts, with their name, value, and rectangle
+//! in physical pixels. Includes:
+//! - deduplication of WinForms mirror controls (same role + same rect) and filtering of window
+//!   chrome (Minimize/Maximize/Close...);
+//! - filters by role/name/value/state (`UiaFilter`);
+//! - last-snapshot cache so `click`/`setValue`/`invoke` by id do not rescan the tree;
+//! - `find_labeled_field` to associate a visible label with its nearest editable field.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -28,22 +28,22 @@ use crate::error::{JumError, Result, Win32Ext};
 use crate::types::{Rect, UiaFilter, contains_ci};
 
 const MAX_SCAN: usize = 300;
-/// Tope de elementos candidatos recogidos antes de deduplicar/filtrar.
+/// Cap on candidate elements collected before deduplicating/filtering.
 const MAX_RAW: usize = 420;
-/// Edad máxima del snapshot cacheado usado por `element_info` (los ids se refrescan con `tree`).
+/// Maximum age of the cached snapshot used by `element_info` (ids are refreshed with `tree`).
 const SNAPSHOT_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiaElement {
-    /// Id para `jump.uia.click(id)` / `invoke(id)` / `setValue(id, valor)`.
+    /// Id for `jump.uia.click(id)` / `invoke(id)` / `setValue(id, value)`.
     pub id: usize,
     /// button, edit, combobox, checkbox, radio, tabitem, listitem, menuitem, dataitem, text, ...
     pub role: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
-    /// Rectángulo en píxeles físicos de pantalla.
+    /// Rectangle in physical screen pixels.
     pub rect: Rect,
     pub enabled: bool,
     pub focused: bool,
@@ -130,8 +130,8 @@ fn is_interactive(ct: i32) -> bool {
     )
 }
 
-/// Ruido de chrome de ventana (botones de la barra de título / menú de sistema) que no aporta
-/// nada al modelo. Solo coincidencias exactas para no ocultar botones legítimos como "Cerrar sesión".
+/// Window chrome noise (title bar buttons / system menu) that adds
+/// nothing for the model. Exact matches only so as not to hide legitimate buttons like "Sign out".
 fn is_chrome(name: &str) -> bool {
     let n = name.trim().to_lowercase();
     matches!(
@@ -187,8 +187,8 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
-/// Recorre la vista de controles de la ventana, deduplica controles espejo y devuelve los
-/// candidatos (elemento COM + datos crudos) hasta `MAX_RAW`.
+/// Walks the window's control view, deduplicates mirror controls, and returns the
+/// candidates (COM element + raw data) up to `MAX_RAW`.
 fn collect_entries(
     automation: &IUIAutomation,
     hwnd_id: i64,
@@ -257,7 +257,7 @@ fn collect_entries(
                     continue;
                 }
             } else if name.is_empty() && !matches!(ct, 50004 | 50003 | 50016 | 50015) {
-                // Botones/etc. sin nombre no son accionables de forma fiable; los edits sí pueden no tenerlo.
+                // Unnamed buttons/etc. are not reliably actionable; edits may lack a name.
                 continue;
             }
             let value = if matches!(ct, 50004 | 50003 | 50016 | 50015) {
@@ -283,8 +283,8 @@ fn collect_entries(
                 focused,
             };
 
-            // Dedupe: WinForms suele exponer el mismo control dos veces (externo/interno) con el
-            // mismo rol y rect. Fusionamos conservando el nombre/valor más informativo.
+            // Dedupe: WinForms often exposes the same control twice (outer/inner) with the
+            // same role and rect. We merge them keeping the most informative name/value.
             if let Some((_, prev)) = out.iter_mut().find(|(_, p)| {
                 p.ct == raw.ct
                     && p.rect == raw.rect
@@ -340,7 +340,7 @@ fn matches_filter(raw: &RawEl, filter: &UiaFilter) -> bool {
     true
 }
 
-/// Aplica el filtro sobre las entradas recolectadas y asigna ids 1..n (en orden de árbol).
+/// Applies the filter to the collected entries and assigns ids 1..n (in tree order).
 fn filter_entries(
     entries: &[(IUIAutomationElement, RawEl)],
     filter: &UiaFilter,
@@ -434,15 +434,15 @@ fn default_filter() -> UiaFilter {
     }
 }
 
-/// Árbol compacto de la ventana según el filtro; guarda el snapshot para acciones por id.
+/// Compact window tree according to the filter; saves the snapshot for actions by id.
 pub fn dump_tree(hwnd_id: i64, filter: &UiaFilter) -> Result<Vec<UiaElement>> {
     let elements = with_uia(|automation| collect_filtered(automation, hwnd_id, filter))?;
     store_snapshot(hwnd_id, filter, &elements);
     Ok(elements)
 }
 
-/// Info cacheada de un elemento (si el snapshot sigue vigente); si no, re-escanea con el filtro
-/// por defecto (sin filtros) y actualiza el snapshot.
+/// Cached info for an element (if the snapshot is still valid); otherwise re-scans with the
+/// default filter (no filters) and updates the snapshot.
 pub fn element_info(hwnd_id: i64, id: usize) -> Result<UiaElement> {
     if id == 0 {
         return Err(JumError::invalid(
@@ -464,7 +464,7 @@ pub fn element_info(hwnd_id: i64, id: usize) -> Result<UiaElement> {
     })
 }
 
-/// Busca el elemento COM correspondiente a un id del último snapshot (o del árbol por defecto).
+/// Finds the COM element corresponding to an id from the last snapshot (or the default tree).
 fn find_target_com(
     automation: &IUIAutomation,
     hwnd_id: i64,
@@ -493,7 +493,7 @@ fn find_target_com(
     Ok((entries[entry_idx].0.clone(), info))
 }
 
-/// Intenta InvokePattern; si no está soportado, devuelve el rect para hacer click con el ratón.
+/// Tries InvokePattern; if unsupported, returns the rect for a mouse click.
 pub fn invoke(hwnd_id: i64, id: usize) -> Result<InvokeOutcome> {
     with_uia(|automation| {
         let (el, info) = find_target_com(automation, hwnd_id, id)?;
@@ -511,7 +511,7 @@ pub fn invoke(hwnd_id: i64, id: usize) -> Result<InvokeOutcome> {
     })
 }
 
-/// Intenta ValuePattern.SetValue; si no está soportado, devuelve el rect para escribir con teclado.
+/// Tries ValuePattern.SetValue; if unsupported, returns the rect for keyboard typing.
 pub fn set_value(hwnd_id: i64, id: usize, value: &str) -> Result<SetValueOutcome> {
     with_uia(|automation| {
         let (el, info) = find_target_com(automation, hwnd_id, id)?;
@@ -534,7 +534,7 @@ pub fn set_value(hwnd_id: i64, id: usize, value: &str) -> Result<SetValueOutcome
 }
 
 // ---------------------------------------------------------------------------
-// Etiqueta -> campo (uia.fill)
+// Label -> field (uia.fill)
 // ---------------------------------------------------------------------------
 
 fn norm_label(s: &str) -> String {
@@ -550,9 +550,9 @@ fn is_field_role(role: &str) -> bool {
     matches!(role, "edit" | "combobox" | "spinner" | "slider")
 }
 
-/// Busca la etiqueta visible que contiene `label` y devuelve el campo editable más cercano
-/// (misma fila a la derecha, debajo alineado, o misma fila a la izquierda). Actualiza el
-/// snapshot para que el id devuelto sirva en `setValue`/`click`.
+/// Finds the visible label containing `label` and returns the nearest editable field
+/// (same row to the right, below aligned, or same row to the left). Updates the
+/// snapshot so the returned id works with `setValue`/`click`.
 pub fn find_labeled_field(hwnd_id: i64, label: &str) -> Result<Option<(UiaElement, UiaElement)>> {
     let needle = norm_label(label);
     if needle.is_empty() {
@@ -561,7 +561,7 @@ pub fn find_labeled_field(hwnd_id: i64, label: &str) -> Result<Option<(UiaElemen
     let els = with_uia(|automation| collect_filtered(automation, hwnd_id, &default_filter()))?;
     store_snapshot(hwnd_id, &default_filter(), &els);
 
-    // 1) Etiquetas visibles (rol text) cuyo nombre normalizado coincide/contiene `needle`.
+    // 1) Visible labels (role text) whose normalized name matches/contains `needle`.
     let mut labels: Vec<(u8, usize, &UiaElement)> = Vec::new();
     for e in els.iter() {
         if e.role != "text" || e.name.is_empty() {
@@ -585,7 +585,7 @@ pub fn find_labeled_field(hwnd_id: i64, label: &str) -> Result<Option<(UiaElemen
         }
     }
 
-    // 2) Fallback: el propio campo tiene `label` en su nombre accesible (p. ej. edit "Usuario").
+    // 2) Fallback: the field itself has `label` in its accessible name (e.g. edit "User").
     for e in &els {
         if is_field_role(&e.role) && e.enabled && !e.name.is_empty() {
             let n = norm_label(&e.name);

@@ -38,7 +38,7 @@ impl Rect {
         p.x >= self.x && p.x < self.right() && p.y >= self.y && p.y < self.bottom()
     }
 
-    /// Intersección con otro rectángulo; None si no se solapan.
+    /// Intersection with another rectangle; None if they do not overlap.
     pub fn intersect(&self, other: &Rect) -> Option<Rect> {
         let x1 = self.x.max(other.x);
         let y1 = self.y.max(other.y);
@@ -80,7 +80,7 @@ pub struct MonitorInfo {
     pub scale: f64,
 }
 
-/// Uno o varios textos (acepta `"edit"` o `["edit", "combobox"]`).
+/// One or more texts (accepts `"edit"` or `["edit", "combobox"]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum StringList {
@@ -107,7 +107,7 @@ impl StringList {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowInfo {
-    /// HWND como entero (seguro en JS: 64 bits con signo < 2^53 en la práctica).
+    /// HWND as an integer (JS-safe: signed 64-bit < 2^53 in practice).
     pub id: i64,
     pub pid: u32,
     pub app: String,
@@ -118,12 +118,12 @@ pub struct WindowInfo {
     pub maximized: bool,
     pub focused: bool,
     pub monitor: Option<usize>,
-    /// Orden Z: 0 = ventana superior.
+    /// Z-order: 0 = topmost window.
     pub z: usize,
 }
 
-/// Selector de ventana. Todos los campos presentes deben cumplirse (AND);
-/// `any` busca en app o title (OR).
+/// Window selector. Every present field must match (AND);
+/// `any` searches app or title (OR).
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowSelector {
@@ -191,13 +191,13 @@ pub fn contains_ci(haystack: &str, needle: &str) -> bool {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenshotOpts {
-    pub monitor: Option<MonitorSel>, // clonado al construir opts derivadas
-    /// Ventana a capturar (búsqueda por id/app/title/any). Si se indica, `region` es relativa
-    /// a la esquina superior izquierda de la ventana y se recorta a los límites de la ventana.
+    pub monitor: Option<MonitorSel>, // cloned when building derived opts
+    /// Window to capture (lookup by id/app/title/any). If specified, `region` is relative
+    /// to the window's top-left corner and is clipped to the window bounds.
     pub window: Option<WindowSelector>,
     pub region: Option<Rect>,
     pub quality: Option<u8>,
-    /// Ancho máximo de la imagen resultante; 0 = sin reescalar. Default 1280.
+    /// Maximum width of the resulting image; 0 = no scaling. Default 1280.
     pub max_width: Option<u32>,
     pub include_cursor: Option<bool>,
 }
@@ -205,15 +205,15 @@ pub struct ScreenshotOpts {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Shot {
-    /// Dimensiones de la imagen codificada (espacio de coordenadas para click).
+    /// Dimensions of the encoded image (coordinate space for click).
     pub width: u32,
     pub height: u32,
-    /// Región física de pantalla capturada antes de reescalar.
+    /// Physical screen region captured before resizing.
     pub screen: Rect,
     pub monitor: Option<usize>,
-    /// Id de la ventana si la captura se pidió con `window`.
+    /// Window id if the capture was requested with `window`.
     pub window: Option<i64>,
-    /// Backend usado para capturar: "dxgi" (Desktop Duplication) o "gdi" (BitBlt).
+    /// Backend used to capture: "dxgi" (Desktop Duplication) or "gdi" (BitBlt).
     pub backend: &'static str,
     pub mime: &'static str,
     pub jpeg_bytes: usize,
@@ -254,7 +254,7 @@ pub struct DragOpts {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TypeOpts {
-    /// "auto" (default), "unicode" o "paste".
+    /// "auto" (default), "unicode", or "paste".
     pub method: Option<String>,
     pub delay_ms: Option<u64>,
     pub restore_clipboard: Option<bool>,
@@ -284,8 +284,8 @@ pub struct LaunchResult {
     pub pid: Option<u32>,
 }
 
-/// Filtro/consulta de elementos UIA. Todos los campos presentes deben cumplirse (AND).
-/// `name` es subcadena case-insensitive; `equals`/`contains`/`value` comparan el `value` del control.
+/// UIA element filter/query. Every present field must match (AND).
+/// `name` is a case-insensitive substring; `equals`/`contains`/`value` compare the control's `value`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiaFilter {
@@ -318,9 +318,9 @@ pub struct WaitChangeOpts {
     pub region: Option<Rect>,
     pub timeout_ms: Option<u64>,
     pub interval_ms: Option<u64>,
-    /// Fracción de celdas muestreadas que deben cambiar (0..1). Default 0.01.
+    /// Fraction of sampled cells that must change (0..1). Default 0.01.
     pub threshold: Option<f64>,
-    /// Diferencia mínima por canal para considerar cambiada una celda (0..255). Default 16.
+    /// Minimum per-channel difference for a cell to be considered changed (0..255). Default 16.
     pub pixel_delta: Option<u32>,
 }
 
@@ -359,7 +359,7 @@ pub struct AppInfo {
     pub name: String,
     /// "startmenu" | "running" | "apppaths"
     pub kind: String,
-    /// Ruta a lanzar (acceso directo .lnk, .exe, etc.).
+    /// Path to launch (.lnk shortcut, .exe, etc.).
     pub launch: String,
     pub target: Option<String>,
     pub args: Option<String>,

@@ -42,7 +42,7 @@ fn hwnd_to_id(hwnd: HWND) -> i64 {
     hwnd.0 as isize as i64
 }
 
-/// Ruta completa del ejecutable de un proceso (vacía si no se puede consultar).
+/// Full path of a process's executable (empty if it cannot be queried).
 pub fn process_path(pid: u32) -> String {
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
@@ -93,8 +93,8 @@ unsafe extern "system" fn child_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     }
 }
 
-/// Las apps UWP (Calculadora, Configuración, Fotos...) se alojan en ApplicationFrameHost.exe;
-/// busca el proceso real en una ventana hija.
+/// UWP apps (Calculator, Settings, Photos, etc.) are hosted in ApplicationFrameHost.exe;
+/// looks for the real process in a child window.
 fn real_uwp_app(hwnd: HWND, host_pid: u32) -> Option<String> {
     let mut search = ChildSearch {
         host_pid,
@@ -221,8 +221,8 @@ fn window_info_for(
     }
 }
 
-/// Enumera ventanas de nivel superior visibles, con título, no ocultas (cloaked) ni tool windows.
-/// Devuelve las ventanas en orden Z (0 = la más superior).
+/// Enumerates visible top-level windows with a title, excluding cloaked and tool windows.
+/// Returns windows in Z-order (0 = topmost).
 pub fn list_windows() -> Result<Vec<WindowInfo>> {
     let monitors = display::list_monitors()?;
     let fg = unsafe { GetForegroundWindow() };
@@ -260,7 +260,7 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
 }
 
-/// Primera ventana (en orden Z) que cumple el selector.
+/// First window (in Z-order) that matches the selector.
 pub fn find_window(selector: &WindowSelector) -> Result<WindowInfo> {
     list_windows()?
         .into_iter()
@@ -298,7 +298,7 @@ pub fn wait_for_window(
     }
 }
 
-/// Trae una ventana al frente (restaurándola si está minimizada). Falla si no queda en foreground.
+/// Brings a window to the foreground (restoring it if minimized). Fails if it does not end up in the foreground.
 pub fn focus_hwnd(hwnd: HWND) -> Result<()> {
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
@@ -318,7 +318,7 @@ pub fn focus_hwnd(hwnd: HWND) -> Result<()> {
             thread::sleep(Duration::from_millis(25));
         }
         if GetForegroundWindow() != hwnd {
-            // Tocar Alt desbloquea la restricción de foreground de Windows.
+            // Tapping Alt unlocks the Windows foreground restriction.
             let _ = crate::input::press("alt", &Default::default());
             activate_with_attach(hwnd);
             thread::sleep(Duration::from_millis(30));
@@ -371,7 +371,7 @@ unsafe fn activate_with_attach(hwnd: HWND) {
     }
 }
 
-/// Enfoca la primera ventana que cumpla el selector y devuelve su información actualizada.
+/// Focuses the first window that matches the selector and returns its updated info.
 pub fn focus_window(selector: &WindowSelector) -> Result<WindowInfo> {
     let info = find_window(selector)?;
     let hwnd = hwnd_from_id(info.id);
@@ -382,9 +382,9 @@ pub fn focus_window(selector: &WindowSelector) -> Result<WindowInfo> {
         .ok_or_else(|| JumError::NotFound("window disappeared after focus".into()))
 }
 
-/// Lanza un ejecutable, acceso directo, URL o `shell:AppsFolder\...` vía ShellExecuteEx.
+/// Launches an executable, shortcut, URL, or `shell:AppsFolder\...` via ShellExecuteEx.
 pub fn shell_execute(target: &str, args: Option<&str>, cwd: Option<&str>) -> Result<Option<u32>> {
-    // Las apps UWP/MSIX se lanzan con explorer.exe + shell:AppsFolder\<AUMID>.
+    // UWP/MSIX apps are launched with explorer.exe + shell:AppsFolder\<AUMID>.
     let owned;
     let (target, args) = if target.to_lowercase().starts_with("shell:") {
         owned = format!("{} {}", target, args.unwrap_or(""));

@@ -1,4 +1,4 @@
-# JUPM CodeMode API (`jump.*`)
+# JUMP CodeMode API (`jump.*`)
 
 `execute` runs JavaScript in a sandbox (QuickJS) with a single global: `jump`. Top-level `await` works.
 Return a string (or any JSON-serializable value) as the final result. `console.log(...)` output is captured
@@ -21,7 +21,7 @@ screen pixels (anchor from `state()` / `windows()` rects).
 
 ```js
 await jump.screenshot({
-  window,         // id | "texto" | /regex/ | {id, app, title, any}: captures ONLY that window.
+  window,         // id | "text" | /regex/ | {id, app, title, any}: captures ONLY that window.
                   //   With `window`, `region` is RELATIVE to the window's top-left and clipped to the window.
   monitor,        // index from jump.monitors(), "primary" (default), or "all" (virtual desktop)
   region,         // {x, y, width, height}: relative to `window` if given, else PHYSICAL screen pixels
@@ -54,8 +54,8 @@ For accessible apps (Win32, WinForms, WPF, UWP, most Electron/Chromium windows) 
 tree as text (no image tokens). Use it to "see" inputs/buttons and act on them by id instead of a vision turn.
 
 ```js
-const t = await jump.uia.tree({ window: /Inicio de sesión/i, maxElements: 80, includeText: true })
-// window defaults to the foreground window; `window` accepts id | "texto" | /regex/ | {id,app,title,any}
+const t = await jump.uia.tree({ window: /Sign in/i, maxElements: 80, includeText: true })
+// window defaults to the foreground window; `window` accepts id | "text" | /regex/ | {id,app,title,any}
 // -> { window:{id,title,app}, count, elements:[
 //        { id, role, name, value?, rect:{x,y,width,height}, enabled, focused } ] }
 // role: edit, button, combobox, checkbox, radio, tabitem, listitem, menuitem, dataitem, text, ...
@@ -66,9 +66,9 @@ const t = await jump.uia.tree({ window: /Inicio de sesión/i, maxElements: 80, i
 Filter server-side to cut tokens and time:
 ```js
 const t = await jump.uia.tree({ interactiveOnly: true })             // no text labels, only actionable controls
-const b = await jump.uia.tree({ role: "button", name: "Guardar" })   // role: string | string[]; name: substring
+const b = await jump.uia.tree({ role: "button", name: "Save" })   // role: string | string[]; name: substring
 const c = await jump.uia.tree({ includeText: false, maxElements: 40 })
-// `name` and `value` also accept RegExp in the sandbox (e.g. name: /guardar|cancelar/i)
+// `name` and `value` also accept RegExp in the sandbox (e.g. name: /save|cancel/i)
 const r = await jump.uia.query({ role: ["edit", "combobox"], enabled: true })  // -> {window, elements, count, total, elapsedMs}
 const f = await jump.uia.find({ window, role: "button", name: "Aceptar" })     // -> {found: element|null, window, count, elapsedMs}
 ```
@@ -78,14 +78,14 @@ Filters (all AND, optional): `role`, `name` (substring CI), `value` (substring o
 
 **Acting on elements:**
 ```js
-await jump.uia.setValue(id, "texto")                    // default: click center + Ctrl+A + Backspace + paste
+await jump.uia.setValue(id, "text")                     // default: click center + Ctrl+A + Backspace + paste
 await jump.uia.setValue(id, "x", { pattern: true })     // opt-in: try ValuePattern (fast, but some controls lie)
 await jump.uia.click(id)                                // mouse click at the element center (cyan cursor overlay)
 await jump.uia.invoke(id, { pattern: true })            // opt-in: try InvokePattern (may double-fire in some WinForms)
-await jump.uia.fill("Usuario", "USUARIO")               // label -> nearest editable field on the same row/below/left
-await jump.uia.fill("Contraseña", "secreto", { window }) // optional window; {pattern:true} opt-in ValuePattern
-await jump.uia.clickText("Iniciar sesión")              // first interactive element whose name contains the text
-await jump.uia.clickText(/guardar|cancelar/i, { window, role: "button", exact: false, index: 0 })
+await jump.uia.fill("Username", "USER")                  // label -> nearest editable field on the same row/below/left
+await jump.uia.fill("Password", "secret", { window })  // optional window; {pattern:true} opt-in ValuePattern
+await jump.uia.clickText("Sign in")              // first interactive element whose name contains the text
+await jump.uia.clickText(/save|cancel/i, { window, role: "button", exact: false, index: 0 })
 ```
 - Default `click`/`setValue` use real mouse/keyboard (reliable, visible in the overlay, logged as "UIA click…").
 - `uia.tree`/`uia.query`/`uia.find` ids belong to the last inspected window and are cached: `click`/`setValue`/
@@ -118,7 +118,7 @@ await jump.press("enter"); await jump.press("alt+f4"); await jump.press("win+r")
 await jump.press("ctrl+plus"); await jump.press("ctrl+minus")   // zoom in/out
 await jump.press("ctrl+a", { holdMs: 15, gapMs: 8 })
 await jump.keyDown("shift"); await jump.keyUp("shift")           // hold keys (e.g. shift+click, games)
-await jump.type("Hola, mundo\nSegunda línea", { method: "auto", restoreClipboard: false })
+await jump.type("Hello, world\nSecond line", { method: "auto", restoreClipboard: false })
 // method: "auto" (default: writes the clipboard and sends Ctrl+V) | "paste" | "unicode"
 //   - auto/paste: fast and exact (accents, emoji, long text). Overwrites the clipboard unless restoreClipboard:true.
 //   - unicode: types character-by-character with Unicode packets (layout independent, no clipboard use).
@@ -137,7 +137,7 @@ numpadsubtract, numpadmultiply, numpaddivide, numpaddecimal, ctrl, shift, alt, w
 Classic Microsoft apps localized to Spanish (Notepad, WordPad, Office, some Win32 apps) derive shortcuts from the
 **Spanish menu labels**, while browsers, VS Code and most Electron/Chrome apps keep the standard English shortcuts.
 Notepad (Spanish) examples: `Ctrl+A` = **Abrir** (opens the file dialog!), `Ctrl+E` = Seleccionar todo,
-`Ctrl+G` = Guardar, `Ctrl+B` = Buscar; `Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Ctrl+Z`, `Ctrl+Y`, `Ctrl+N` behave as usual.
+`Ctrl+G` = Save, `Ctrl+B` = Find; `Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Ctrl+Z`, `Ctrl+Y`, `Ctrl+N` behave as usual.
 So in Notepad use `jump.press("ctrl+e")` to select all, not `ctrl+a`. If a shortcut does something unexpected,
 check the screenshot and adapt (e.g. click menus, use localized shortcuts, or clear text with repeated backspace).
 
@@ -185,14 +185,14 @@ await jump.wait(150); await sleep(150)              // interruptible sleep in ms
 ### Conditional waits on UIA (no screenshots, no fixed sleeps)
 
 Poll the UI Automation tree until a condition is met (default poll 60 ms, default timeout 8000 ms).
-`window` slices `winRef`: id | "texto" | /regex/ | {id,app,title,any}; omit it to use the foreground window.
+`window` slices `winRef`: id | "text" | /regex/ | {id,app,title,any}; omit it to use the foreground window.
 
 ```js
 // Appears an element (role/name/value/equals/contains/enabled/focused/interactiveOnly...):
-const r = await jump.waitForElement({ window: /Inicio de sesión/i, role: "edit", name: "Usuario", timeoutMs: 6000 })
+const r = await jump.waitForElement({ window: /Sign in/i, role: "edit", name: "Username", timeoutMs: 6000 })
 // -> { found: element|null, window:{id,title,app}|null, elapsedMs }
-// `name` / `value` accept RegExp too: name: /guardar|cancelar/i (filtered in the sandbox).
-const b = await jump.waitForElement({ role: "button", name: "Guardar", enabled: true })
+// `name` / `value` accept RegExp too: name: /save|cancel/i (filtered in the sandbox).
+const b = await jump.waitForElement({ role: "button", name: "Save", enabled: true })
 
 // Field reaches a value (exact string, {contains:true} substring, or RegExp):
 const v = await jump.waitForValue({ window, role: "edit", name: "Total", equals: "$114.69", timeoutMs: 4000 })
@@ -211,8 +211,8 @@ const res = await jump.actAndVerify(async () => { await jump.uia.click(btnId) },
 // expect:"window" -> waits for o.target/o.window to appear; expect:"windowClosed" -> waits until it closes;
 // expect:"focus" -> waits until o.target/o.window is foreground.
 // -> { verified, expect, elapsedMs, attempts, action, detail }
-const r2 = await jump.actAndVerify(async () => { await jump.type("hola") }, {
-  expect: "value", window: /Bloc de notas/i, role: "document", contains: "hola", timeoutMs: 3000
+const r2 = await jump.actAndVerify(async () => { await jump.type("hello") }, {
+  expect: "value", window: /Bloc de notas/i, role: "document", contains: "hello", timeoutMs: 3000
 })
 ```
 Notes: `waitForElement`/`waitForValue` refresh the UIA snapshot, so after they resolve you can act on
@@ -232,7 +232,7 @@ await jump.apps({ query: "calc", refresh: false })
 // -> { apps:[{ name, kind:"startmenu"|"uwp"|"running", launch, target, args, running }], count, total, elapsedMs }
 // First call scans and caches (~1-2 s); later calls are instant. Use refresh:true after installing apps.
 await jump.clipboard.read()         // -> string (empty when clipboard has no text)
-await jump.clipboard.write("texto") // -> { chars }
+await jump.clipboard.write("text")  // -> { chars }
 ```
 
 ## Saved flows (reusable recipes)
@@ -245,13 +245,13 @@ Store a parameterized JS recipe once and run it later with one call; flows live 
 await jump.flows.list()        // -> [{ name, description, chars }]
 await jump.flows.save("bloc-escribir", `
 const l = await jump.launch("notepad", { waitForWindow: { app: "notepad" }, timeoutMs: 12000 });
-if (!l.found) throw new Error("no se abrió el Bloc de notas");
+if (!l.found) throw new Error("Notepad did not open");
 await jump.focus(l.window.id);
 await jump.wait(250);
 await jump.type(args.texto);
-return "escrito: " + args.texto.length + " chars";
-`, { description: "Abre el Bloc de notas y escribe texto" })
-const out = await jump.flows.run("bloc-escribir", { texto: "Hola desde un flujo" })
+return "written: " + args.texto.length + " chars";
+`, { description: "Opens Notepad and writes text" })
+const out = await jump.flows.run("bloc-escribir", { texto: "Hello from a flow" })
 await jump.flows.read("bloc-escribir")   // source code string
 await jump.flows.remove("bloc-escribir") // -> { removed: true|false }
 ```
@@ -288,7 +288,7 @@ comment so `jump.flows.list()` is self-documenting.
 9. **Reuse what works:** for repetitive multi-step tasks, save the working script as a parameterized flow with
    `jump.flows.save(name, code, {description})` and call `jump.flows.run(name, args)` next time.
 10. **Errors throw** with a message; catch them to recover (`try { ... } catch (e) { return String(e); }`).
-    Elevated windows need JUPM elevated; UAC secure desktop/lock screen cannot be automated.
+    Elevated windows need JUMP elevated; UAC secure desktop/lock screen cannot be automated.
 
 ## Examples
 
@@ -297,43 +297,43 @@ Open Notepad and write text:
 await jump.launch("notepad");
 let r = await jump.waitForWindow({ app: "notepad" }, { timeoutMs: 8000 });
 if (!r.found) r = await jump.waitForWindow({ any: "Bloc de notas" }, { timeoutMs: 4000 });
-if (!r.found) return "No se abrió el Bloc de notas";
+if (!r.found) return "Notepad did not open";
 await jump.focus(r.found.id);
 await jump.wait(300);
 const wins = await jump.windows({ app: "notepad" });
-console.log("titulo:", wins[0] && wins[0].title);
+console.log("title:", wins[0] && wins[0].title);
 // Notepad may restore previous tabs; Ctrl+N opens a new window/tab if needed (or click "+" on a screenshot).
-await jump.type("Hola desde JUPM\nSegunda línea");   // pega por portapapeles (auto)
+await jump.type("Hello from JUMP\nSecond line");   // pastes via clipboard (auto)
 await jump.wait(200);
 await jump.screenshot();
-return "Bloc de notas abierto con texto escrito.";
+return "Notepad opened with text written.";
 ```
 
 Efficient multi-step flow (launch → wait → inspect → fill → submit → wait → verify in ONE call):
 ```js
 // Example: app with a login window followed by a second window/dialog.
-await jump.launch("mi-app");
-let r = await jump.waitForWindow(/Inicio de sesión/i, { timeoutMs: 20000 });
-if (!r.found) return "No se abrió la ventana de inicio de sesión";
+await jump.launch("my-app");
+let r = await jump.waitForWindow(/Sign in/i, { timeoutMs: 20000 });
+if (!r.found) return "The login window did not open";
 
 // 1) Discover the fields without a screenshot (text only, ~ms):
 let t = await jump.uia.tree({ window: r.found.id });
 // -> elements: [{id, role:"edit"|"button"|"text", name, rect, ...}, ...]
-// Pick the edit ids (by value/name/label order) and the "Iniciar sesión" button id:
+// Pick the edit ids (by value/name/label order) and the "Sign in" button id:
 const edits = t.elements.filter(e => e.role === "edit");
-const loginBtn = t.elements.find(e => e.role === "button" && /iniciar sesión/i.test(e.name));
+const loginBtn = t.elements.find(e => e.role === "button" && /sign in/i.test(e.name));
 if (edits.length < 2 || !loginBtn) {
   // Fallback: one small image of only the dialog if UIA is not informative:
   await jump.screenshot({ window: r.found.id });
-  return "UIA insuficiente; revisar captura de la ventana";
+  return "Insufficient UIA; check the window screenshot";
 }
-await jump.uia.setValue(edits[0].id, "USUARIO");
-await jump.uia.setValue(edits[1].id, "CLAVE");
+await jump.uia.setValue(edits[0].id, "USER");
+await jump.uia.setValue(edits[1].id, "PASSWORD");
 await jump.uia.click(loginBtn.id);
 
 // 2) Wait for the next window that appears (no polling turns):
 r = await jump.waitForWindow(/Panel principal/i, { timeoutMs: 30000 });
-if (!r.found) return "No apareció la ventana principal";
+if (!r.found) return "The main window did not appear";
 // 3) Inspect the next window (UIA first; if custom-drawn, one window-only screenshot):
 const main = await jump.uia.tree({ window: r.found.id });
 return { loginWindow: "ok", mainWindow: r.found.title, mainElements: main.elements.slice(0, 12) };
@@ -346,5 +346,5 @@ await jump.click(240, 120);                 // center of the captured region ima
 await jump.observe(async () => { await jump.click(400, 80); }, { timeoutMs: 2000 });
 await jump.wait(150);
 await jump.screenshot({ window: "JUMP Test Pad" });   // verify just that window
-return "Listo";
+return "Done";
 ```

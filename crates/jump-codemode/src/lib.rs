@@ -1,8 +1,8 @@
-//! Runtime CodeMode de JUPM: ejecuta JavaScript en QuickJS (sandbox) con la API global `jump.*`.
+//! JUMP CodeMode runtime: runs JavaScript in QuickJS (sandbox) with the global `jump.*` API.
 //!
-//! Las llamadas `jump.*` son síncronas por debajo (bloquean el hilo de ejecución, que corre en
-//! `spawn_blocking`), pero la API expuesta es `async` para que `await jump.click(...)` funcione
-//! de forma natural en el código que escriben los modelos.
+//! `jump.*` calls are synchronous under the hood (they block the execution thread, which runs in
+//! `spawn_blocking`), but the exposed API is `async` so `await jump.click(...)` works
+//! naturally in the code written by models.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -52,7 +52,7 @@ impl RunOptions {
     }
 }
 
-/// Imagen adjunta al resultado (JPEG en base64).
+/// Image attached to the result (JPEG in base64).
 #[derive(Debug, Clone)]
 pub struct ImageOut {
     pub mime: &'static str,
@@ -67,11 +67,11 @@ pub struct RunTimings {
     pub host_calls: u32,
 }
 
-/// Resultado de ejecutar un script CodeMode.
+/// Result of running a CodeMode script.
 #[derive(Debug, Clone)]
 pub struct RunOutput {
     pub ok: bool,
-    /// Texto principal para el modelo: resultado + logs (o ERROR + logs).
+    /// Main text for the model: result + logs (or ERROR + logs).
     pub text: String,
     pub result_text: String,
     pub logs: Vec<String>,
@@ -121,7 +121,7 @@ struct HostState {
     logs: Vec<String>,
     coord_space: Option<CoordSpace>,
     marks: Vec<ScreenMark>,
-    /// Última ventana inspeccionada con jump.uia.tree() (para click/invoke/setValue por id).
+    /// Last window inspected with jump.uia.tree() (for click/invoke/setValue by id).
     uia_window: Option<i64>,
     host_calls: u32,
     screenshots: u32,
@@ -162,11 +162,11 @@ impl TimeoutCtx {
     }
 }
 
-/// Ejecuta un script CodeMode de forma síncrona en el hilo actual.
-/// Nunca entra en pánico por errores del script: los devuelve en `RunOutput`.
+/// Runs a CodeMode script synchronously on the current thread.
+/// Never panics due to script errors: it returns them in `RunOutput`.
 pub fn run_script(controller: Arc<Controller>, code: String, opts: RunOptions) -> RunOutput {
     let started = Instant::now();
-    // Overlay indicador: visible durante toda la ejecución y durante el periodo de gracia posterior.
+    // Indicator overlay: visible during the entire run and during the subsequent grace period.
     overlay::begin_activity();
     struct OverlayActivityGuard;
     impl Drop for OverlayActivityGuard {
@@ -425,10 +425,10 @@ fn format_caught<'js>(ctx: &Ctx<'js>, caught: CaughtError<'js>) -> String {
 }
 
 fn clean_stack(stack: &str) -> String {
-    // El prelude se evalúa como `eval_script` y el script del usuario va dentro de
-    // `(async () => {\n<code>\n})()`, así que su línea N es la línea N+2 del wrapper.
-    // Filtramos frames internos del prelude (funciones conocidas o anónimas) y remapeamos las
-    // líneas del usuario a jump_code.js.
+    // The prelude is evaluated as `eval_script` and the user script goes inside
+    // `(async () => {\n<code>\n})()`, so its line N is line N+2 of the wrapper.
+    // We filter internal prelude frames (known or anonymous functions) and remap the
+    // user lines to jump_code.js.
     const PRELUDE_FNS: &[&str] = &[
         "call",
         "opt",
@@ -501,7 +501,7 @@ fn clean_stack(stack: &str) -> String {
             if rest.contains("(eval_script:") && PRELUDE_FNS.contains(&fname) {
                 continue;
             }
-            // Frames del wrapper del propio script (async IIFE) no aportan al usuario.
+            // Frames from the script's own wrapper (async IIFE) add nothing for the user.
             if fname == "jump_code.js" || fname.ends_with("/jump_code.js") {
                 continue;
             }
@@ -615,7 +615,7 @@ fn parse_args<T: DeserializeOwned>(value: &Value, what: &str) -> jump_core::Resu
         .map_err(|e| jump_core::JumError::invalid(format!("{what}: {e}")))
 }
 
-/// Texto compacto de una sola línea para el log del overlay.
+/// Compact single-line text for the overlay log.
 fn preview_text(text: &str, max_chars: usize) -> String {
     let flat: String = text
         .chars()
@@ -675,7 +675,7 @@ fn ensure_not_minimized(win: &WindowInfo) -> jump_core::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Flujos guardados (.jump/flows/<name>.js)
+// Saved flows (.jump/flows/<name>.js)
 // ---------------------------------------------------------------------------
 
 fn flows_dir() -> PathBuf {
@@ -873,8 +873,8 @@ fn dispatch(
                 st.screenshots = st.screenshots.saturating_add(1);
                 st.screenshots_ms += shot.total_ms;
             }
-            // El overlay resalta solo la zona capturada cuando es una ventana o región;
-            // una captura normal (monitor/escritorio) vuelve al contorno de todas las pantallas.
+            // The overlay highlights only the captured area when it is a window or region;
+            // a normal capture (monitor/desktop) returns the outline to all monitors.
             let region_capture = opts.window.is_some() || opts.region.is_some();
             overlay::set_focus_region(if region_capture {
                 Some(shot.screen)
@@ -882,9 +882,9 @@ fn dispatch(
                 None
             });
             overlay::record_action(if attach {
-                format!("Captura {}×{}", shot.width, shot.height)
+                format!("Capture {}×{}", shot.width, shot.height)
             } else {
-                format!("Captura interna {}×{}", shot.width, shot.height)
+                format!("Internal capture {}×{}", shot.width, shot.height)
             });
             Ok(shot_json)
         }
@@ -907,13 +907,13 @@ fn dispatch(
                 .trim()
                 .to_lowercase();
             let verb = if btn.starts_with('r') {
-                "Click derecho"
+                "Right click"
             } else if btn.starts_with('m') {
-                "Click central"
+                "Middle click"
             } else if count >= 3 {
                 "Triple click"
             } else if count == 2 {
-                "Doble click"
+                "Double click"
             } else {
                 "Click"
             };
@@ -931,7 +931,7 @@ fn dispatch(
             let (sx, sy) = map_point(state, x, y, screen)?;
             let opts: MoveOpts = parse_args(&opts_val, "move options")?;
             controller.move_mouse(sx, sy, &opts)?;
-            overlay::record_action(format!("Mover a {sx}, {sy}"));
+            overlay::record_action(format!("Move to {sx}, {sy}"));
             Ok(json!({ "x": sx, "y": sy }))
         }
         "drag" => {
@@ -951,7 +951,7 @@ fn dispatch(
             let (tx, ty) = map_point(state, number_arg(&to, "x")?, number_arg(&to, "y")?, screen)?;
             let opts: DragOpts = parse_args(&opts_val, "drag options")?;
             controller.drag((fx, fy), (tx, ty), &opts)?;
-            overlay::record_action(format!("Arrastrar ({fx}, {fy}) → ({tx}, {ty})"));
+            overlay::record_action(format!("Drag ({fx}, {fy}) → ({tx}, {ty})"));
             Ok(json!({
                 "from": { "x": fx, "y": fy },
                 "to": { "x": tx, "y": ty }
@@ -983,7 +983,7 @@ fn dispatch(
                 overlay::record_action(if dx == 0 {
                     format!("Scroll {dy}")
                 } else if dy == 0 {
-                    format!("Scroll horizontal {dx}")
+                    format!("Horizontal scroll {dx}")
                 } else {
                     format!("Scroll {dy}, {dx}")
                 });
@@ -1003,7 +1003,7 @@ fn dispatch(
             let opts_val = args.get("opts").cloned().unwrap_or(Value::Null);
             let opts: PressOpts = parse_args(&opts_val, "press options")?;
             controller.press(combo, &opts)?;
-            overlay::record_action(format!("Tecla {combo}"));
+            overlay::record_action(format!("Key {combo}"));
             Ok(json!({ "combo": combo }))
         }
         "keyDown" => {
@@ -1012,7 +1012,7 @@ fn dispatch(
                 .and_then(Value::as_str)
                 .ok_or_else(|| jump_core::JumError::invalid("keyDown: missing 'key'"))?;
             controller.key_down(key)?;
-            overlay::record_action(format!("Mantener {key}"));
+            overlay::record_action(format!("Hold {key}"));
             Ok(json!({ "key": key }))
         }
         "keyUp" => {
@@ -1021,7 +1021,7 @@ fn dispatch(
                 .and_then(Value::as_str)
                 .ok_or_else(|| jump_core::JumError::invalid("keyUp: missing 'key'"))?;
             controller.key_up(key)?;
-            overlay::record_action(format!("Soltar {key}"));
+            overlay::record_action(format!("Release {key}"));
             Ok(json!({ "key": key }))
         }
         "type" => {
@@ -1029,7 +1029,7 @@ fn dispatch(
             let opts_val = args.get("opts").cloned().unwrap_or(Value::Null);
             let opts: TypeOpts = parse_args(&opts_val, "type options")?;
             controller.type_text(text, &opts)?;
-            overlay::record_action(format!("Escribir \"{}\"", preview_text(text, 36)));
+            overlay::record_action(format!("Type \"{}\"", preview_text(text, 36)));
             Ok(json!({ "chars": text.chars().count() }))
         }
         "windows" => {
@@ -1057,7 +1057,7 @@ fn dispatch(
                 ));
             }
             let info = controller.focus(&selector)?;
-            overlay::record_action(format!("Enfocar \"{}\"", preview_text(&info.title, 34)));
+            overlay::record_action(format!("Focus \"{}\"", preview_text(&info.title, 34)));
             Ok(json!(info))
         }
         "launch" => {
@@ -1070,7 +1070,7 @@ fn dispatch(
             let mut launch_opts: LaunchOpts = parse_args(&opts_val, "launch options")?;
             launch_opts.app = app;
             let res = controller.launch(&launch_opts)?;
-            overlay::record_action(format!("Abrir \"{}\"", preview_text(&res.target, 30)));
+            overlay::record_action(format!("Open \"{}\"", preview_text(&res.target, 30)));
             Ok(json!(res))
         }
         "waitForWindow" => {
@@ -1095,9 +1095,9 @@ fn dispatch(
             let res = controller.wait_for_window(&selector, timeout, poll, Some(&stop_check))?;
             match &res.found {
                 Some(w) => {
-                    overlay::record_action(format!("Ventana \"{}\"", preview_text(&w.title, 34)))
+                    overlay::record_action(format!("Window \"{}\"", preview_text(&w.title, 34)))
                 }
-                None => overlay::record_action("Esperar ventana (timeout)"),
+                None => overlay::record_action("Wait for window (timeout)"),
             }
             Ok(json!(res))
         }
@@ -1157,7 +1157,7 @@ fn dispatch(
             let code = args.get("code").and_then(Value::as_str).unwrap_or("");
             let description = args.get("description").and_then(Value::as_str).unwrap_or("");
             let saved = flows_save(name, code, description)?;
-            overlay::record_action(format!("Guardar flujo \"{}\"", preview_text(name, 28)));
+            overlay::record_action(format!("Save flow \"{}\"", preview_text(name, 28)));
             Ok(saved)
         }
         "flows.remove" => {
@@ -1184,9 +1184,9 @@ fn dispatch(
                 .ok_or_else(|| jump_core::JumError::invalid("uia.invoke: missing 'id'"))?
                 as usize;
             let hwnd = uia_hwnd(state)?;
-            // Por defecto: click de ratón en el centro del elemento (fiable y visible con el cursor
-            // celeste). Con {pattern:true} se intenta primero InvokePattern (puede duplicar clicks
-            // en algunos controles WinForms).
+            // By default: mouse click at the center of the element (reliable and visible with the cyan
+            // cursor). With {pattern:true}, it first tries InvokePattern (may fire twice
+            // on some WinForms controls).
             let use_pattern = args
                 .get("pattern")
                 .and_then(Value::as_bool)
@@ -1195,7 +1195,7 @@ fn dispatch(
                 if let jump_core::uia::InvokeOutcome::Invoked { name } =
                     jump_core::uia::invoke(hwnd, id)?
                 {
-                    overlay::record_action(format!("UIA invocar \"{}\"", preview_text(&name, 30)));
+                    overlay::record_action(format!("UIA invoke \"{}\"", preview_text(&name, 30)));
                     return Ok(json!({ "name": name, "via": "invokePattern" }));
                 }
             }
@@ -1213,9 +1213,9 @@ fn dispatch(
                 as usize;
             let value = args.get("value").and_then(Value::as_str).unwrap_or("");
             let hwnd = uia_hwnd(state)?;
-            // Por defecto: click + Ctrl+A + Backspace + tecleo (fiable; el cursor celeste marca el
-            // campo). Con {pattern:true} se intenta ValuePattern.SetValue (rápido, pero algunos
-            // controles WinForms devuelven OK sin actualizar el campo real).
+            // By default: click + Ctrl+A + Backspace + typing (reliable; the cyan cursor marks the
+            // field). With {pattern:true}, it tries ValuePattern.SetValue (fast, but some
+            // WinForms controls return OK without updating the actual field).
             let use_pattern = args
                 .get("pattern")
                 .and_then(Value::as_bool)
@@ -1225,7 +1225,7 @@ fn dispatch(
                     jump_core::uia::set_value(hwnd, id, value)?
                 {
                     overlay::record_action(format!(
-                        "UIA escribir \"{}\" en \"{}\"",
+                        "UIA type \"{}\" into \"{}\"",
                         preview_text(value, 24),
                         preview_text(&name, 24)
                     ));
@@ -1239,7 +1239,7 @@ fn dispatch(
             controller.press("backspace", &PressOpts::default())?;
             controller.type_text(value, &TypeOpts::default())?;
             overlay::record_action(format!(
-                "UIA escribir \"{}\" en \"{}\"",
+                "UIA type \"{}\" into \"{}\"",
                 preview_text(value, 24),
                 preview_text(&info.name, 24)
             ));
@@ -1281,7 +1281,7 @@ fn dispatch(
                 None => controller.wait_for_change(&opts, Some(&stop_check))?,
             };
             if res.changed {
-                overlay::record_action("Cambio en pantalla");
+                overlay::record_action("Change on screen");
             }
             Ok(json!(res))
         }
@@ -1343,7 +1343,7 @@ fn dispatch(
     }
 }
 
-// Re-export útil para consumidores que construyan prompts.
+// Useful re-export for consumers that build prompts.
 pub fn help_text() -> &'static str {
     HELP_TEXT
 }
