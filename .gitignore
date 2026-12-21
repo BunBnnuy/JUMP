@@ -1,0 +1,14 @@
+# secrets — nunca commitear
+.env
+.env.*
+!.env.example
+
+# Rust
+/target
+**/*.rs.bk
+
+# runtime / artefactos de JUPM (capturas, logs, caché)
+/.jump/
+*.log
+
+/logs/

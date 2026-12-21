@@ -1,0 +1,22 @@
+[package]
+name = "jump-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jump"
+path = "src/main.rs"
+
+[dependencies]
+jump-core = { path = "../jump-core" }
+jump-codemode = { path = "../jump-codemode" }
+jump-agent = { path = "../jump-agent" }
+rmcp = { version = "3.16", features = ["server", "transport-io", "macros"] }
+schemars = "1"
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
