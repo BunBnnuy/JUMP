@@ -399,7 +399,6 @@ fn validate_execute_request(req: &ExecuteReq) -> Result<ValidatedExecute, String
 
 #[derive(Clone)]
 struct JumpServer {
-    controller: Arc<Controller>,
     policy: PolicySummary,
     executes: Arc<Semaphore>,
 }
@@ -419,7 +418,6 @@ fn codemode_policy_config_error() -> Option<String> {
 
 impl JumpServer {
     fn new() -> anyhow::Result<Self> {
-        let controller = Controller::new()?;
         let mut policy = PolicySummary::from_env();
         // Prefer the authoritative CodeMode parser's configuration error so the
         // server fails closed identically before spawning any script work.
@@ -430,7 +428,6 @@ impl JumpServer {
             eprintln!("[jump] MCP policy configuration error (all operations fail closed): {err}");
         }
         Ok(Self {
-            controller: Arc::new(controller),
             policy,
             executes: Arc::new(Semaphore::new(MAX_IN_FLIGHT_EXECUTES)),
         })
@@ -475,11 +472,21 @@ impl JumpServer {
                 "ERROR: server busy: at most {MAX_IN_FLIGHT_EXECUTES} execute requests may be in flight; retry after a running batch finishes"
             ));
         };
-        // Refreshes the overlay label with the MCP client name on every call
+        // The controller performs no desktop work until CodeMode acquires a
+        // control batch on the first policy-permitted desktop operation.
+        let controller = match Controller::new() {
+            Ok(controller) => Arc::new(controller),
+            Err(err) => {
+                return tool_error(format!(
+                    "ERROR: desktop controller initialization failed: {err}"
+                ));
+            }
+        };
+        // Refreshes the source label used by the overlay/control panel when it starts
         // (works with any protocol version, even if notifications/initialized does not arrive).
+        // This only stores a label; it does not create windows, hooks, or threads.
         apply_source_from_client_info(context.client_info());
         let opts = RunOptions::with_timeout_ms(Some(validated.timeout_ms));
-        let controller = self.controller.clone();
         // Per-request cancellation token (cancelled by notifications/cancelled or
         // transport disconnect). Checked before starting run_script; CodeMode does
         // not expose per-job mid-run cancellation, so this never uses the global
@@ -708,7 +715,11 @@ fn apply_source_from_client_info(client: Option<Implementation>) {
     if !changed {
         return;
     }
-    eprintln!("[jump] MCP client reported label (unverified): {label:?}");
+    // Noninteractive startup/handshake/help/policy checks must stay silent and
+    // desktop-free; only log the display-only label once desktop UI is running.
+    if overlay::is_started() {
+        eprintln!("[jump] MCP client reported label (unverified): {label:?}");
+    }
     overlay::set_source(&label);
 }
 
@@ -755,14 +766,13 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn cmd_mcp() -> anyhow::Result<()> {
-    // Decorative activity overlay (blue border + label + cyan cursor + last 3 actions).
-    // JUMP_OVERLAY=0 only hides this decorative layer; native safety controls are
-    // owned by jump-core and stay visible. Client metadata only updates a marked,
+    // Desktop state initializes lazily: startup, handshake, tools/list, help, invalid
+    // input, policy-denied scripts, and pure scripts create no overlay/control windows,
+    // no input hooks, no captures, and no app-cache prewarm. On the first policy-permitted
+    // desktop operation, CodeMode acquires the control batch and calls
+    // `overlay::ensure_started()` (which honors JUMP_OVERLAY for the decorative layer and
+    // always starts the native safety controls). Client metadata only updates a marked,
     // sanitized, bounded label and never changes policy or visibility.
-    overlay::enable(&initial_source("JUMP"));
-    // Prewarms the Start Menu index in the background (disk/memory cache) so that
-    // the first jump.launch() does not pay for the COM/PowerShell scan.
-    std::thread::spawn(jump_core::apps::prewarm);
     let server = JumpServer::new()?;
     let service = server
         .serve(rmcp::transport::io::stdio())
@@ -819,7 +829,6 @@ fn run_repl_script(controller: &Arc<Controller>, code: &str) {
 fn cmd_repl() -> anyhow::Result<()> {
     use std::io::{BufRead, IsTerminal, Write};
     overlay::enable(&initial_source("JUMP CLI"));
-    std::thread::spawn(jump_core::apps::prewarm);
     let controller = Arc::new(Controller::new()?);
     if std::io::stdin().is_terminal() {
         println!("JUMP REPL — JavaScript with `jump.*` (one line per script; `exit` to quit).");
@@ -890,7 +899,6 @@ async fn cmd_agent(
     cfg.max_tokens = max_tokens;
 
     overlay::enable(&initial_source("JUMP Agent"));
-    std::thread::spawn(jump_core::apps::prewarm);
     let controller = Arc::new(Controller::new()?);
     println!(
         "JUMP agent | model={} | maxSteps={} | keepImages={} | reasoning={}",

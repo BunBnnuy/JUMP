@@ -74,6 +74,17 @@ pub const MAX_ERROR_CHARS: usize = 8_000;
 
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Prewarms the Start Menu app index once, when a managed desktop batch first starts.
+static PREWARM_ONCE: std::sync::Once = std::sync::Once::new();
+
+fn prewarm_apps_once() {
+    PREWARM_ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("jump-prewarm".to_string())
+            .spawn(jump_core::apps::prewarm);
+    });
+}
+
 fn new_run_id() -> String {
     let seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -349,27 +360,36 @@ struct GateInner {
     stop: RefCell<Option<StopInfo>>,
     last_pause_seen: Cell<Duration>,
     pause_epoch: Cell<u64>,
+    /// Time spent waiting in the desktop control queue before owning a batch.
+    queue_wait: Cell<Duration>,
+    /// Whether a managed batch was acquired and overlay activity started.
+    overlay_active: Cell<bool>,
 }
 
 /// Execution gate shared by the JS interrupt handler and every host call.
-/// In managed mode it binds a core control batch; in isolated test mode it
-/// enforces local timeouts/checkpoints without touching global desktop control.
+/// In managed mode it lazily acquires a core control batch on the first
+/// policy-permitted desktop operation; pure JS, logging, help, invalid input,
+/// and policy-denied scripts never touch desktop control, hooks, or overlay.
+/// In isolated test mode it enforces local timeouts/checkpoints without
+/// touching global desktop control.
 #[derive(Clone)]
 struct Gate {
     inner: Rc<GateInner>,
 }
 
 impl Gate {
-    fn new_managed(started: Instant, timeout_ms: u64, batch: control::Batch, inputs: InputOwnership) -> Self {
+    fn new_managed(started: Instant, timeout_ms: u64, inputs: InputOwnership) -> Self {
         Self {
             inner: Rc::new(GateInner {
                 started,
                 timeout_ms,
-                backend: GateBackend::Managed(RefCell::new(Some(batch))),
+                backend: GateBackend::Managed(RefCell::new(None)),
                 inputs,
                 stop: RefCell::new(None),
                 last_pause_seen: Cell::new(Duration::ZERO),
                 pause_epoch: Cell::new(0),
+                queue_wait: Cell::new(Duration::ZERO),
+                overlay_active: Cell::new(false),
             }),
         }
     }
@@ -384,12 +404,59 @@ impl Gate {
                 stop: RefCell::new(None),
                 last_pause_seen: Cell::new(Duration::ZERO),
                 pause_epoch: Cell::new(0),
+                queue_wait: Cell::new(Duration::ZERO),
+                overlay_active: Cell::new(false),
             }),
         }
     }
 
     fn managed(&self) -> bool {
         matches!(&self.inner.backend, GateBackend::Managed(_))
+    }
+
+    fn overlay_active(&self) -> bool {
+        self.inner.overlay_active.get()
+    }
+
+    /// Lazily acquires the desktop control batch on the first permitted
+    /// non-log/non-help host operation. Isolated runs never acquire a batch.
+    fn ensure_batch(&self) -> Result<(), StopInfo> {
+        if let Some(existing) = self.stop_error() {
+            return Err(existing);
+        }
+        let GateBackend::Managed(cell) = &self.inner.backend else {
+            return Ok(());
+        };
+        if cell.borrow().is_some() {
+            return Ok(());
+        }
+        let wait_started = Instant::now();
+        let acquired = control::Batch::acquire();
+        let waited = wait_started.elapsed();
+        self.inner.queue_wait.set(
+            self.inner
+                .queue_wait
+                .get()
+                .saturating_add(waited),
+        );
+        match acquired {
+            Ok(batch) => {
+                *cell.borrow_mut() = Some(batch);
+                overlay::ensure_started();
+                overlay::begin_activity();
+                self.inner.overlay_active.set(true);
+                prewarm_apps_once();
+                Ok(())
+            }
+            Err(err) => {
+                let info = if control::cancelled() {
+                    self.record_stop("cancelled", self.cancel_message())
+                } else {
+                    self.record_stop("control_unavailable", err)
+                };
+                Err(info)
+            }
+        }
     }
 
     fn paused_duration(&self) -> Duration {
@@ -408,6 +475,7 @@ impl Gate {
             .started
             .elapsed()
             .saturating_sub(self.paused_duration())
+            .saturating_sub(self.inner.queue_wait.get())
     }
 
     fn pause_epoch(&self) -> u64 {
@@ -468,22 +536,18 @@ impl Gate {
             return Err(existing);
         }
         if let GateBackend::Managed(cell) = &self.inner.backend {
-            let checkpoint_result = {
-                let mut borrow = cell.borrow_mut();
-                match borrow.as_mut() {
-                    Some(batch) => batch.checkpoint(),
-                    None => Err("control batch is no longer active".to_string()),
+            let mut borrow = cell.borrow_mut();
+            if let Some(batch) = borrow.as_mut() {
+                if let Err(err) = batch.checkpoint() {
+                    let info = if control::cancelled() {
+                        self.record_stop("cancelled", self.cancel_message())
+                    } else if err.to_ascii_lowercase().contains("foreground") {
+                        self.record_stop("foreground_changed", err)
+                    } else {
+                        self.record_stop("control_error", err)
+                    };
+                    return Err(info);
                 }
-            };
-            if let Err(err) = checkpoint_result {
-                let info = if control::cancelled() {
-                    self.record_stop("cancelled", self.cancel_message())
-                } else if err.to_ascii_lowercase().contains("foreground") {
-                    self.record_stop("foreground_changed", err)
-                } else {
-                    self.record_stop("control_error", err)
-                };
-                return Err(info);
             }
         }
         self.observe_pause();
@@ -522,7 +586,7 @@ impl Gate {
                 if cell.borrow().is_some() {
                     control::status()
                 } else {
-                    "finished".to_string()
+                    "not started".to_string()
                 }
             }
             GateBackend::Isolated => "isolated".to_string(),
@@ -639,40 +703,15 @@ fn run_script_inner(controller: Option<Arc<Controller>>, code: String, opts: Run
     let policy = Rc::new(policy::Policy::from_env());
     let inputs = InputOwnership::new();
 
-    // Queue acquisition is governed by the control module's FIFO/timeout; the
-    // script execution timeout starts only once this batch owns control.
-    let acquired_batch = if controller.is_some() {
-        match control::Batch::acquire() {
-            Ok(batch) => Some(batch),
-            Err(err) => {
-                let (state, code) = if control::cancelled() {
-                    (RunState::Cancelled, "cancelled")
-                } else {
-                    (RunState::Rejected, "control_unavailable")
-                };
-                return preflight_output(id, state, code, err, attempt_started);
-            }
-        }
-    } else {
-        None
-    };
+    // The script execution timeout excludes paused time and time spent waiting
+    // in the desktop control queue when a batch is lazily acquired.
     let started = Instant::now();
 
     let (gate, mut cleanup) = if let Some(controller) = controller {
-        let batch = match acquired_batch {
-            Some(batch) => batch,
-            None => {
-                let msg = "control batch acquisition failed".to_string();
-                return preflight_output(
-                    id,
-                    RunState::Rejected,
-                    "control_unavailable",
-                    msg,
-                    started,
-                );
-            }
-        };
-        let gate = Gate::new_managed(started, timeout_ms, batch, inputs.clone());
+        // Managed gates acquire their control batch lazily on the first
+        // policy-permitted desktop operation, so startup/pure/denied scripts
+        // never install input hooks or start overlay threads.
+        let gate = Gate::new_managed(started, timeout_ms, inputs.clone());
         let cleanup = BatchCleanupGuard {
             controller: Some(controller),
             gate: gate.clone(),
@@ -689,23 +728,18 @@ fn run_script_inner(controller: Option<Arc<Controller>>, code: String, opts: Run
         (gate, cleanup)
     };
 
-    // Indicator overlay only for managed desktop batches (never in isolated mode).
+    // Ends overlay activity only if a managed batch was actually acquired.
     struct OverlayActivityGuard {
-        active: bool,
+        gate: Gate,
     }
     impl Drop for OverlayActivityGuard {
         fn drop(&mut self) {
-            if self.active {
+            if self.gate.overlay_active() {
                 overlay::end_activity();
             }
         }
     }
-    let overlay_guard = if gate.managed() {
-        overlay::begin_activity();
-        OverlayActivityGuard { active: true }
-    } else {
-        OverlayActivityGuard { active: false }
-    };
+    let overlay_guard = OverlayActivityGuard { gate: gate.clone() };
 
     let state = Rc::new(RefCell::new(HostState::new(max_images, inputs.clone())));
     let rt = match Runtime::new() {
@@ -1187,6 +1221,17 @@ fn host_call(
         let message = args.get("message").and_then(Value::as_str).unwrap_or("");
         state.borrow_mut().push_log(level, message);
         return json!({ "ok": true, "value": null }).to_string();
+    }
+
+    // `help` is read-only text and needs no desktop control batch. Every other
+    // policy-permitted host operation lazily acquires the managed control batch
+    // (queues, installs/verifies input safety hooks, starts overlay/controls).
+    if method != "help" {
+        if let Err(stop) = gate.ensure_batch() {
+            sync_pause_state(state, gate);
+            state.borrow_mut().remember_error(stop.code, &stop.message);
+            return host_error_json(stop.code, &stop.message);
+        }
     }
 
     {
@@ -2238,5 +2283,15 @@ mod tests {
     #[test]
     fn flow_size_limit_matches_policy() {
         assert_eq!(MAX_FLOW_BYTES as u64, policy::MAX_FLOW_BYTES);
+    }
+
+    #[test]
+    fn managed_gate_is_lazy_without_desktop_state() {
+        let gate = Gate::new_managed(Instant::now(), 5000, InputOwnership::new());
+        assert!(gate.managed());
+        assert!(!gate.overlay_active());
+        assert_eq!(gate.control_status(), "not started");
+        assert_eq!(gate.paused_duration(), Duration::ZERO);
+        assert!(gate.checkpoint().is_ok());
     }
 }

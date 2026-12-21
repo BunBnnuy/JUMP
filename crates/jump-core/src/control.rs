@@ -58,7 +58,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
 };
-use windows::core::w;
+use windows::core::PCWSTR;
+
+const PROD_NAMESPACE: &str = "JUMP.Control.V1";
 
 /// Default maximum time a caller waits in the FIFO queue in [`Batch::acquire`].
 pub const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -856,6 +858,7 @@ struct Runtime {
     _mutex: OwnedHandle,
     _wake: OwnedHandle,
     shared: SharedPtr,
+    hooks_required: bool,
     hook_error: Option<String>,
     self_pid: u32,
     self_start: u64,
@@ -905,6 +908,9 @@ impl Runtime {
     }
 
     fn hooks_ready(&self) -> Result<(), String> {
+        if !self.hooks_required {
+            return Ok(());
+        }
         if let Some(error) = &self.hook_error {
             return Err(format!("input safety hooks unavailable: {error}"));
         }
@@ -912,6 +918,137 @@ impl Runtime {
             return Err("input safety hooks are not running".to_string());
         }
         Ok(())
+    }
+
+    /// Production reads the real foreground HWND; hook-free test runtimes stay desktop-free.
+    fn foreground_window_id(&self) -> isize {
+        if self.hooks_required {
+            foreground_window_id()
+        } else {
+            0
+        }
+    }
+
+    fn request_manual_pause(&self) {
+        unsafe {
+            request_manual_pause_raw(self.shared_ptr());
+        }
+        self.signal_wake();
+    }
+
+    fn request_resume(&self) {
+        unsafe {
+            clear_pause_raw(self.shared_ptr());
+        }
+        self.signal_wake();
+    }
+
+    fn request_emergency(&self) {
+        let ptr = self.shared_ptr();
+        unsafe {
+            trigger_emergency_raw(ptr);
+        }
+        if let Ok(_guard) = self.lock_timeout(500) {
+            unsafe {
+                clear_all_waiters_locked(ptr);
+            }
+        }
+        self.signal_wake();
+    }
+
+    fn request_rearm(&self) {
+        let ptr = self.shared_ptr();
+        if let Ok(_guard) = self.lock_timeout(500) {
+            unsafe {
+                let was_emergency = is_emergency_raw(ptr);
+                rearm_raw(ptr);
+                if was_emergency {
+                    // Waiters queued before or during the emergency carry a cancelled epoch and
+                    // are already required to fail. Removing their entries while the mutex is
+                    // held keeps a suspended waiter from delaying new post-rearm tickets. New
+                    // waiters cannot enqueue until this critical section is released.
+                    clear_all_waiters_locked(ptr);
+                }
+            }
+        } else {
+            unsafe {
+                rearm_raw(ptr);
+            }
+        }
+        self.signal_wake();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        unsafe { cancelled_raw(self.shared_ptr()) }
+    }
+
+    fn status_line(&self) -> String {
+        let rt = self;
+        let hooks = if rt.hooks_ready().is_ok() {
+            "ready"
+        } else {
+            "unavailable"
+        };
+        let snapshot = {
+            let ptr = rt.shared_ptr();
+            match rt.lock_timeout(1000) {
+                Ok(_guard) => unsafe {
+                    rt.reap_locked(ptr);
+                    let emergency = is_emergency_raw(ptr);
+                    let paused = is_paused_raw(ptr);
+                    let owner_active = (*ptr).owner_active.load(Ordering::Acquire) != 0;
+                    let owner_pid = read_u32(addr_of!((*ptr).owner_pid));
+                    let owner_job = if owner_active {
+                        read_owner_job_locked(ptr)
+                    } else {
+                        String::new()
+                    };
+                    Some((
+                        emergency,
+                        paused,
+                        owner_active,
+                        owner_pid,
+                        owner_job,
+                        queue_len_locked(ptr),
+                    ))
+                },
+                Err(_) => None,
+            }
+        };
+        let (emergency, paused, owner_active, owner_pid, owner_job, queue_len) = match snapshot {
+            Some(values) => values,
+            None => unsafe {
+                let ptr = rt.shared_ptr();
+                (
+                    is_emergency_raw(ptr),
+                    is_paused_raw(ptr),
+                    (*ptr).owner_active.load(Ordering::Acquire) != 0,
+                    0,
+                    String::new(),
+                    0,
+                )
+            },
+        };
+        let owner = if owner_active && !owner_job.is_empty() {
+            sanitize_one_line(&owner_job)
+        } else {
+            "none".to_string()
+        };
+        if emergency {
+            format!(
+                "state=emergency suspended-until-manual-rearm owner={owner} owner_pid={owner_pid} queue={queue_len} hooks={hooks}"
+            )
+        } else if paused {
+            format!(
+                "state=paused owner={owner} owner_pid={owner_pid} queue={queue_len} hooks={hooks}"
+            )
+        } else if owner_active {
+            format!(
+                "state=running owner={owner} owner_pid={owner_pid} queue={queue_len} hooks={hooks}"
+            )
+        } else {
+            format!("state=idle owner=none owner_pid=0 queue={queue_len} hooks={hooks}")
+        }
     }
 
     unsafe fn reap_locked(&self, ptr: *mut SharedState) {
@@ -952,7 +1089,18 @@ impl Runtime {
 
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
-fn init_runtime() -> Result<Runtime, String> {
+fn wide_string(text: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(text)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn init_runtime_with(namespace: &str, install_hooks: bool) -> Result<Runtime, String> {
+    let mapping_name = wide_string(&format!("Local\\{namespace}.Shared"));
+    let mutex_name = wide_string(&format!("Local\\{namespace}.Mutex"));
+    let wake_name = wide_string(&format!("Local\\{namespace}.Wake"));
     let mapping = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
@@ -960,7 +1108,7 @@ fn init_runtime() -> Result<Runtime, String> {
             PAGE_READWRITE,
             0,
             SHARED_BYTES as u32,
-            w!("Local\\JUMP.Control.V1.Shared"),
+            PCWSTR(mapping_name.as_ptr()),
         )
     }
     .map_err(|error| format!("CreateFileMappingW failed: {error}"))?;
@@ -981,9 +1129,9 @@ fn init_runtime() -> Result<Runtime, String> {
         ));
     }
     let shared = SharedPtr(view.Value as *mut SharedState);
-    let mutex = unsafe { CreateMutexW(None, false, w!("Local\\JUMP.Control.V1.Mutex")) }
+    let mutex = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) }
         .map_err(|error| format!("CreateMutexW failed: {error}"))?;
-    let wake = unsafe { CreateEventW(None, false, false, w!("Local\\JUMP.Control.V1.Wake")) }
+    let wake = unsafe { CreateEventW(None, false, false, PCWSTR(wake_name.as_ptr())) }
         .map_err(|error| format!("CreateEventW failed: {error}"))?;
     let self_pid = unsafe { GetCurrentProcessId() };
     let self_start = process_start_time(self_pid);
@@ -992,6 +1140,7 @@ fn init_runtime() -> Result<Runtime, String> {
         _mutex: OwnedHandle(mutex),
         _wake: OwnedHandle(wake),
         shared,
+        hooks_required: install_hooks,
         hook_error: None,
         self_pid,
         self_start,
@@ -1000,9 +1149,15 @@ fn init_runtime() -> Result<Runtime, String> {
         let _guard = rt.lock_timeout(5000)?;
         unsafe { init_shared_if_needed(rt.shared_ptr()) };
     }
-    let hook_result = start_input_hooks(rt.shared_ptr(), rt._wake.0);
-    rt.hook_error = hook_result.err();
+    if install_hooks {
+        let hook_result = start_input_hooks(rt.shared_ptr(), rt._wake.0);
+        rt.hook_error = hook_result.err();
+    }
     Ok(rt)
+}
+
+fn init_runtime() -> Result<Runtime, String> {
+    init_runtime_with(PROD_NAMESPACE, true)
 }
 
 fn runtime() -> Result<&'static Runtime, String> {
@@ -1120,6 +1275,10 @@ impl Batch {
     /// Acquires exclusive desktop control with an explicit queue timeout.
     pub fn acquire_timeout(timeout: Duration) -> Result<Batch, String> {
         let rt = runtime()?;
+        Self::acquire_timeout_on(rt, timeout)
+    }
+
+    fn acquire_timeout_on(rt: &'static Runtime, timeout: Duration) -> Result<Batch, String> {
         rt.hooks_ready()?;
         let ptr = rt.shared_ptr();
         let started = Instant::now();
@@ -1201,7 +1360,7 @@ impl Batch {
                 }
                 let owner_active = unsafe { (*ptr).owner_active.load(Ordering::Acquire) != 0 };
                 if !owner_active && unsafe { earliest_ticket_locked(ptr) } == Some(ticket) {
-                    let foreground = foreground_window_id();
+                    let foreground = rt.foreground_window_id();
                     let granted = unsafe {
                         grant_owner_locked(
                             ptr,
@@ -1320,7 +1479,7 @@ impl Batch {
                 inner.needs_revalidate
             };
             if need_revalidate {
-                let current = foreground_window_id();
+                let current = self.rt.foreground_window_id();
                 if !foreground_matches(self.expected_foreground, current) {
                     self.finish_pause();
                     return Err(format!(
@@ -1383,7 +1542,7 @@ impl Drop for Batch {
 /// emergency stop that has not released yet. Safe to call from tight native polling loops.
 pub fn cancelled() -> bool {
     match RUNTIME.get() {
-        Some(Ok(rt)) => unsafe { cancelled_raw(rt.shared_ptr()) },
+        Some(Ok(rt)) => rt.is_cancelled(),
         _ => false,
     }
 }
@@ -1392,73 +1551,12 @@ pub fn cancelled() -> bool {
 /// only the active state contains the words `paused` / `emergency`, and running/idle contains
 /// `running` / `idle`.
 pub fn status() -> String {
-    let rt = match runtime() {
-        Ok(rt) => rt,
+    match runtime() {
+        Ok(rt) => rt.status_line(),
         Err(error) => {
             let clean = sanitize_one_line(&error);
-            return format!("state=unavailable reason={clean}");
+            format!("state=unavailable reason={clean}")
         }
-    };
-    let hooks = if rt.hooks_ready().is_ok() {
-        "ready"
-    } else {
-        "unavailable"
-    };
-    let snapshot = {
-        let ptr = rt.shared_ptr();
-        match rt.lock_timeout(1000) {
-            Ok(_guard) => unsafe {
-                rt.reap_locked(ptr);
-                let emergency = is_emergency_raw(ptr);
-                let paused = is_paused_raw(ptr);
-                let owner_active = (*ptr).owner_active.load(Ordering::Acquire) != 0;
-                let owner_pid = read_u32(addr_of!((*ptr).owner_pid));
-                let owner_job = if owner_active {
-                    read_owner_job_locked(ptr)
-                } else {
-                    String::new()
-                };
-                Some((
-                    emergency,
-                    paused,
-                    owner_active,
-                    owner_pid,
-                    owner_job,
-                    queue_len_locked(ptr),
-                ))
-            },
-            Err(_) => None,
-        }
-    };
-    let (emergency, paused, owner_active, owner_pid, owner_job, queue_len) = match snapshot {
-        Some(values) => values,
-        None => unsafe {
-            let ptr = rt.shared_ptr();
-            (
-                is_emergency_raw(ptr),
-                is_paused_raw(ptr),
-                (*ptr).owner_active.load(Ordering::Acquire) != 0,
-                0,
-                String::new(),
-                0,
-            )
-        },
-    };
-    let owner = if owner_active && !owner_job.is_empty() {
-        sanitize_one_line(&owner_job)
-    } else {
-        "none".to_string()
-    };
-    if emergency {
-        format!(
-            "state=emergency suspended-until-manual-rearm owner={owner} owner_pid={owner_pid} queue={queue_len} hooks={hooks}"
-        )
-    } else if paused {
-        format!("state=paused owner={owner} owner_pid={owner_pid} queue={queue_len} hooks={hooks}")
-    } else if owner_active {
-        format!("state=running owner={owner} owner_pid={owner_pid} queue={queue_len} hooks={hooks}")
-    } else {
-        format!("state=idle owner=none owner_pid=0 queue={queue_len} hooks={hooks}")
     }
 }
 
@@ -1472,20 +1570,14 @@ fn sanitize_one_line(text: &str) -> String {
 /// [`resume`] is called; queued waiters keep their FIFO positions.
 pub fn pause() {
     if let Ok(rt) = runtime() {
-        unsafe {
-            request_manual_pause_raw(rt.shared_ptr());
-        }
-        rt.signal_wake();
+        rt.request_manual_pause();
     }
 }
 
 /// Clears manual/takeover pause. Batches continue only after foreground revalidation passes.
 pub fn resume() {
     if let Ok(rt) = runtime() {
-        unsafe {
-            clear_pause_raw(rt.shared_ptr());
-        }
-        rt.signal_wake();
+        rt.request_resume();
     }
 }
 
@@ -1493,16 +1585,7 @@ pub fn resume() {
 /// batch at its next checkpoint. New acquisitions fail until [`rearm`] is called explicitly.
 pub fn emergency() {
     if let Ok(rt) = runtime() {
-        let ptr = rt.shared_ptr();
-        unsafe {
-            trigger_emergency_raw(ptr);
-        }
-        if let Ok(_guard) = rt.lock_timeout(500) {
-            unsafe {
-                clear_all_waiters_locked(ptr);
-            }
-        }
-        rt.signal_wake();
+        rt.request_emergency();
     }
 }
 
@@ -1510,25 +1593,7 @@ pub fn emergency() {
 /// revives a cancelled batch and never preempts a live owner that has not released yet.
 pub fn rearm() {
     if let Ok(rt) = runtime() {
-        let ptr = rt.shared_ptr();
-        if let Ok(_guard) = rt.lock_timeout(500) {
-            unsafe {
-                let was_emergency = is_emergency_raw(ptr);
-                rearm_raw(ptr);
-                if was_emergency {
-                    // Waiters queued before or during the emergency carry a cancelled epoch and
-                    // are already required to fail. Removing their entries while the mutex is
-                    // held keeps a suspended waiter from delaying new post-rearm tickets. New
-                    // waiters cannot enqueue until this critical section is released.
-                    clear_all_waiters_locked(ptr);
-                }
-            }
-        } else {
-            unsafe {
-                rearm_raw(ptr);
-            }
-        }
-        rt.signal_wake();
+        rt.request_rearm();
     }
 }
 
@@ -1539,7 +1604,10 @@ pub fn rearm() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
     use std::mem::MaybeUninit;
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::Arc;
     use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEMOVE, WM_MOUSEWHEEL};
 
     struct TestShared {
@@ -1940,5 +2008,728 @@ mod tests {
         assert!(validate_job_id(&a).is_ok());
         assert!(validate_job_id("").is_err());
         assert!(validate_job_id(&"x".repeat(JOB_ID_MAX + 1)).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Automated multi-process regression tests (private namespace, no hooks)
+    // -----------------------------------------------------------------------
+
+    fn test_runtime(namespace: &str) -> &'static Runtime {
+        assert!(
+            namespace.starts_with("JUMP.Control.Test."),
+            "tests must use a private namespace, got {namespace}"
+        );
+        let rt = init_runtime_with(namespace, false).expect("initialize private test runtime");
+        Box::leak(Box::new(rt))
+    }
+
+    fn unique_test_namespace(tag: &str) -> String {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0);
+        format!(
+            "JUMP.Control.Test.{}.{}.{}.{}",
+            std::process::id(),
+            nanos,
+            seq,
+            tag
+        )
+    }
+
+    #[derive(Debug, Clone)]
+    struct TestSnapshot {
+        owner_active: bool,
+        owner_pid: u32,
+        owner_ticket: u64,
+        owner_batch_epoch: u64,
+        queue_len: usize,
+        earliest_ticket: Option<u64>,
+        queued_tickets: Vec<u64>,
+        emergency: bool,
+        emergency_epoch: u64,
+        cancelled: bool,
+    }
+
+    fn test_snapshot(rt: &Runtime) -> TestSnapshot {
+        let ptr = rt.shared_ptr();
+        let _guard = rt.lock_timeout(5000).expect("lock private test state");
+        unsafe {
+            rt.reap_locked(ptr);
+            let mut queued_tickets = Vec::new();
+            for i in 0..MAX_QUEUE {
+                let entry = read_entry(addr_of!((*ptr).queue[i]));
+                if entry.in_use != 0 {
+                    queued_tickets.push(entry.ticket);
+                }
+            }
+            queued_tickets.sort_unstable();
+            TestSnapshot {
+                owner_active: (*ptr).owner_active.load(Ordering::Acquire) != 0,
+                owner_pid: read_u32(addr_of!((*ptr).owner_pid)),
+                owner_ticket: read_u64(addr_of!((*ptr).owner_ticket)),
+                owner_batch_epoch: (*ptr).owner_batch_epoch.load(Ordering::Acquire),
+                queue_len: queued_tickets.len(),
+                earliest_ticket: queued_tickets.first().copied(),
+                queued_tickets,
+                emergency: is_emergency_raw(ptr),
+                emergency_epoch: (*ptr).emergency_epoch.load(Ordering::Acquire),
+                cancelled: cancelled_raw(ptr),
+            }
+        }
+    }
+
+    fn wait_for_snapshot<F>(
+        rt: &Runtime,
+        description: &str,
+        timeout: Duration,
+        predicate: F,
+    ) -> TestSnapshot
+    where
+        F: Fn(&TestSnapshot) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let snapshot = test_snapshot(rt);
+            if predicate(&snapshot) {
+                return snapshot;
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out waiting for {description}; last snapshot: {snapshot:?}");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn emit_protocol(line: &str) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "JUMPTEST:{line}");
+        let _ = out.flush();
+    }
+
+    fn parse_timeout_ms(arg: &str) -> Duration {
+        let ms = arg.trim().parse::<u64>().unwrap_or(20_000);
+        Duration::from_millis(ms)
+    }
+
+    fn child_acquire_hold(rt: &'static Runtime, arg: &str) {
+        match Batch::acquire_timeout_on(rt, parse_timeout_ms(arg)) {
+            Ok(batch) => {
+                emit_protocol(&format!("ACQUIRED {}", batch.ticket()));
+                match batch.checkpoint() {
+                    Ok(()) => emit_protocol("CHECKPOINT_OK"),
+                    Err(error) => emit_protocol(&format!("CHECKPOINT_ERR:{error}")),
+                }
+                let mut holder = Some(batch);
+                let stdin = std::io::stdin();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match stdin.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    match line.trim() {
+                        "checkpoint" => {
+                            let result = holder.as_ref().expect("batch still present").checkpoint();
+                            match result {
+                                Ok(()) => emit_protocol("CHECKPOINT_OK"),
+                                Err(error) => {
+                                    emit_protocol(&format!("CHECKPOINT_ERR:{error}"));
+                                }
+                            }
+                        }
+                        "release" => {
+                            let batch = holder.take();
+                            drop(batch);
+                            emit_protocol("RELEASED");
+                            break;
+                        }
+                        "exit" => break,
+                        other => panic!("unknown child command: {other}"),
+                    }
+                }
+            }
+            Err(error) => emit_protocol(&format!("ACQUIRE_ERR:{error}")),
+        }
+    }
+
+    fn child_one_shot(rt: &'static Runtime, arg: &str) {
+        match Batch::acquire_timeout_on(rt, parse_timeout_ms(arg)) {
+            Ok(batch) => {
+                let ticket = batch.ticket();
+                emit_protocol(&format!("ACQUIRED {ticket}"));
+                match batch.checkpoint() {
+                    Ok(()) => emit_protocol("CHECKPOINT_OK"),
+                    Err(error) => emit_protocol(&format!("CHECKPOINT_ERR:{error}")),
+                }
+                drop(batch);
+                emit_protocol(&format!("RELEASED {ticket}"));
+            }
+            Err(error) => emit_protocol(&format!("ACQUIRE_ERR:{error}")),
+        }
+    }
+
+    /// Child-process entry point invoked by the parent tests via `current_exe()`.
+    /// Outside a spawned child (`JUMP_CONTROL_MP_CHILD` unset) this test is a no-op.
+    #[test]
+    fn multi_process_worker() {
+        let scenario = match std::env::var("JUMP_CONTROL_MP_CHILD") {
+            Ok(value) if !value.is_empty() => value,
+            _ => return,
+        };
+        let namespace = std::env::var("JUMP_CONTROL_MP_NAMESPACE")
+            .expect("child requires JUMP_CONTROL_MP_NAMESPACE");
+        let arg = std::env::var("JUMP_CONTROL_MP_ARG").unwrap_or_default();
+        let rt = test_runtime(&namespace);
+        match scenario.as_str() {
+            "acquire_hold" => child_acquire_hold(rt, &arg),
+            "one_shot" => child_one_shot(rt, &arg),
+            other => panic!("unknown child scenario: {other}"),
+        }
+    }
+
+    struct ChildProc {
+        name: String,
+        child: Child,
+        stdin: Option<ChildStdin>,
+        rx: mpsc::Receiver<String>,
+        lines: Arc<Mutex<Vec<String>>>,
+        stdout_thread: Option<thread::JoinHandle<()>>,
+        stderr_thread: Option<thread::JoinHandle<()>>,
+        exited: bool,
+    }
+
+    impl ChildProc {
+        fn spawn(scenario: &str, namespace: &str, arg: &str) -> Self {
+            let exe = std::env::current_exe().expect("resolve test executable");
+            let mut child = Command::new(exe)
+                .arg("--exact")
+                .arg("control::tests::multi_process_worker")
+                .arg("--nocapture")
+                .env("JUMP_CONTROL_MP_CHILD", scenario)
+                .env("JUMP_CONTROL_MP_NAMESPACE", namespace)
+                .env("JUMP_CONTROL_MP_ARG", arg)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn child test process");
+            let name = format!("{scenario}#{}", child.id());
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take().expect("piped stdout");
+            let stderr = child.stderr.take().expect("piped stderr");
+            let (tx, rx) = mpsc::channel::<String>();
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let lines_stdout = Arc::clone(&lines);
+            let stdout_thread = thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    lines_stdout
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(format!("stdout: {line}"));
+                    if let Some(payload) = line.strip_prefix("JUMPTEST:") {
+                        let _ = tx.send(payload.to_string());
+                    }
+                }
+            });
+            let lines_stderr = Arc::clone(&lines);
+            let stderr_thread = thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    lines_stderr
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(format!("stderr: {line}"));
+                }
+            });
+            Self {
+                name,
+                child,
+                stdin,
+                rx,
+                lines,
+                stdout_thread: Some(stdout_thread),
+                stderr_thread: Some(stderr_thread),
+                exited: false,
+            }
+        }
+
+        fn id(&self) -> u32 {
+            self.child.id()
+        }
+
+        fn logs(&self) -> String {
+            self.lines
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .join("\n")
+        }
+
+        fn join_io(&mut self) {
+            if let Some(handle) = self.stdout_thread.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = self.stderr_thread.take() {
+                let _ = handle.join();
+            }
+        }
+
+        fn expect_line(&mut self, prefix: &str, timeout: Duration) -> String {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    panic!(
+                        "timed out waiting for child {} to emit {:?}; logs:\n{}",
+                        self.name,
+                        prefix,
+                        self.logs()
+                    );
+                }
+                match self
+                    .rx
+                    .recv_timeout(deadline.saturating_duration_since(now))
+                {
+                    Ok(payload) => {
+                        if let Some(rest) = payload.strip_prefix(prefix) {
+                            return rest.to_string();
+                        }
+                        panic!(
+                            "child {} emitted unexpected protocol line {:?} while waiting for {:?}; logs:\n{}",
+                            self.name,
+                            payload,
+                            prefix,
+                            self.logs()
+                        );
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        panic!(
+                            "timed out waiting for child {} to emit {:?}; logs:\n{}",
+                            self.name,
+                            prefix,
+                            self.logs()
+                        );
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let status = self.child.try_wait().ok().flatten();
+                        panic!(
+                            "child {} ended before emitting {:?}; status={:?}; logs:\n{}",
+                            self.name,
+                            prefix,
+                            status,
+                            self.logs()
+                        );
+                    }
+                }
+            }
+        }
+
+        fn expect_ticket(&mut self, timeout: Duration) -> u64 {
+            self.expect_line("ACQUIRED ", timeout)
+                .trim()
+                .parse::<u64>()
+                .expect("child reported a numeric ticket")
+        }
+
+        fn send_line(&mut self, line: &str) {
+            let stdin = self.stdin.as_mut().expect("child stdin is open");
+            writeln!(stdin, "{line}").expect("write to child stdin");
+            stdin.flush().expect("flush child stdin");
+        }
+
+        fn wait_success(&mut self, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match self.child.try_wait().expect("poll child process") {
+                    Some(status) => {
+                        self.exited = true;
+                        self.join_io();
+                        assert!(
+                            status.success(),
+                            "child {} failed with {status:?}; logs:\n{}",
+                            self.name,
+                            self.logs()
+                        );
+                        return;
+                    }
+                    None => {
+                        if Instant::now() >= deadline {
+                            panic!(
+                                "timed out waiting for child {} to exit; logs:\n{}",
+                                self.name,
+                                self.logs()
+                            );
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+
+        fn kill_now(&mut self) {
+            let _ = self.stdin.take();
+            self.child.kill().expect("terminate child process");
+            let status = self.child.wait().expect("wait for terminated child");
+            self.exited = true;
+            self.join_io();
+            assert!(
+                !status.success(),
+                "force-killed child {} unexpectedly exited successfully",
+                self.name
+            );
+        }
+    }
+
+    impl Drop for ChildProc {
+        fn drop(&mut self) {
+            let _ = self.stdin.take();
+            if !self.exited {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.exited = true;
+            }
+            self.join_io();
+        }
+    }
+
+    #[test]
+    fn multi_process_fifo_is_shared_across_processes() {
+        let namespace = unique_test_namespace("fifo");
+        let rt = test_runtime(&namespace);
+        let mut owner = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        assert_eq!(owner.expect_ticket(Duration::from_secs(10)), 1);
+        owner.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        let snapshot = test_snapshot(rt);
+        assert!(snapshot.owner_active);
+        assert_eq!(snapshot.owner_pid, owner.id());
+        assert_eq!(snapshot.owner_ticket, 1);
+        assert_eq!(snapshot.queue_len, 0);
+
+        let mut first_waiter = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        let snapshot = wait_for_snapshot(rt, "first waiter queued", Duration::from_secs(5), |s| {
+            s.queue_len == 1
+        });
+        assert_eq!(snapshot.queued_tickets, vec![2]);
+        assert_eq!(snapshot.earliest_ticket, Some(2));
+
+        let mut second_waiter = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        let snapshot = wait_for_snapshot(rt, "second waiter queued", Duration::from_secs(5), |s| {
+            s.queue_len == 2
+        });
+        assert_eq!(snapshot.queued_tickets, vec![2, 3]);
+        assert_eq!(snapshot.earliest_ticket, Some(2));
+
+        owner.send_line("release");
+        owner.expect_line("RELEASED", Duration::from_secs(5));
+        owner.wait_success(Duration::from_secs(5));
+
+        assert_eq!(first_waiter.expect_ticket(Duration::from_secs(10)), 2);
+        first_waiter.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        let snapshot = test_snapshot(rt);
+        assert!(snapshot.owner_active);
+        assert_eq!(snapshot.owner_pid, first_waiter.id());
+        assert_eq!(snapshot.owner_ticket, 2);
+        assert_eq!(snapshot.queued_tickets, vec![3]);
+
+        first_waiter.send_line("release");
+        first_waiter.expect_line("RELEASED", Duration::from_secs(5));
+        first_waiter.wait_success(Duration::from_secs(5));
+
+        assert_eq!(second_waiter.expect_ticket(Duration::from_secs(10)), 3);
+        second_waiter.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        second_waiter.send_line("release");
+        second_waiter.expect_line("RELEASED", Duration::from_secs(5));
+        second_waiter.wait_success(Duration::from_secs(5));
+
+        let snapshot = test_snapshot(rt);
+        assert!(!snapshot.owner_active);
+        assert_eq!(snapshot.owner_ticket, 0);
+        assert_eq!(snapshot.queue_len, 0);
+        assert!(!snapshot.cancelled);
+    }
+
+    #[test]
+    fn multi_process_timed_out_waiter_cancels_only_its_queue_entry() {
+        let namespace = unique_test_namespace("timeout");
+        let rt = test_runtime(&namespace);
+        let mut owner = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        assert_eq!(owner.expect_ticket(Duration::from_secs(10)), 1);
+        owner.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+
+        let mut persistent_waiter = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        let snapshot = wait_for_snapshot(
+            rt,
+            "persistent waiter queued",
+            Duration::from_secs(5),
+            |s| s.queued_tickets == vec![2],
+        );
+        assert_eq!(snapshot.owner_ticket, 1);
+
+        let mut timed_waiter = ChildProc::spawn("one_shot", &namespace, "250");
+        let error = timed_waiter.expect_line("ACQUIRE_ERR:", Duration::from_secs(5));
+        assert!(
+            error.contains("timed out"),
+            "unexpected timeout error: {error}"
+        );
+        timed_waiter.wait_success(Duration::from_secs(5));
+
+        let snapshot = wait_for_snapshot(
+            rt,
+            "timed out waiter removed",
+            Duration::from_secs(5),
+            |s| s.queue_len == 1 && s.owner_active && s.owner_ticket == 1,
+        );
+        assert_eq!(snapshot.queued_tickets, vec![2]);
+        assert_eq!(snapshot.earliest_ticket, Some(2));
+
+        owner.send_line("release");
+        owner.expect_line("RELEASED", Duration::from_secs(5));
+        owner.wait_success(Duration::from_secs(5));
+
+        assert_eq!(persistent_waiter.expect_ticket(Duration::from_secs(10)), 2);
+        persistent_waiter.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        persistent_waiter.send_line("release");
+        persistent_waiter.expect_line("RELEASED", Duration::from_secs(5));
+        persistent_waiter.wait_success(Duration::from_secs(5));
+
+        let mut probe = ChildProc::spawn("one_shot", &namespace, "5000");
+        assert_eq!(probe.expect_ticket(Duration::from_secs(10)), 4);
+        probe.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        probe.expect_line("RELEASED ", Duration::from_secs(5));
+        probe.wait_success(Duration::from_secs(5));
+
+        let snapshot = test_snapshot(rt);
+        assert!(!snapshot.owner_active);
+        assert_eq!(snapshot.queue_len, 0);
+    }
+
+    #[test]
+    fn multi_process_emergency_cancels_active_batch_and_queued_waiters() {
+        let namespace = unique_test_namespace("cancel");
+        let rt = test_runtime(&namespace);
+        let mut owner = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        assert_eq!(owner.expect_ticket(Duration::from_secs(10)), 1);
+        owner.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+
+        let mut waiter = ChildProc::spawn("one_shot", &namespace, "20000");
+        let snapshot = wait_for_snapshot(
+            rt,
+            "waiter queued before emergency",
+            Duration::from_secs(5),
+            |s| s.queued_tickets == vec![2],
+        );
+        assert!(!snapshot.emergency);
+
+        rt.request_emergency();
+        assert!(rt.is_cancelled());
+        let snapshot =
+            wait_for_snapshot(rt, "emergency clears queue", Duration::from_secs(5), |s| {
+                s.emergency && s.queue_len == 0 && s.cancelled
+            });
+        assert_eq!(snapshot.emergency_epoch, 1);
+        assert_eq!(snapshot.owner_ticket, 1);
+
+        let waiter_error = waiter.expect_line("ACQUIRE_ERR:", Duration::from_secs(10));
+        assert!(
+            waiter_error.contains("emergency"),
+            "unexpected cancelled-waiter error: {waiter_error}"
+        );
+        waiter.wait_success(Duration::from_secs(5));
+
+        owner.send_line("checkpoint");
+        let active_error = owner.expect_line("CHECKPOINT_ERR:", Duration::from_secs(5));
+        assert!(
+            active_error.contains("emergency stop"),
+            "unexpected active-batch error: {active_error}"
+        );
+
+        owner.send_line("release");
+        owner.expect_line("RELEASED", Duration::from_secs(5));
+        owner.wait_success(Duration::from_secs(5));
+
+        let snapshot = test_snapshot(rt);
+        assert!(!snapshot.owner_active);
+        assert_eq!(snapshot.queue_len, 0);
+        assert!(snapshot.emergency);
+        assert!(snapshot.cancelled);
+        assert!(rt.is_cancelled());
+
+        // While still latched, new acquisitions fail outright.
+        let mut blocked = ChildProc::spawn("one_shot", &namespace, "5000");
+        let blocked_error = blocked.expect_line("ACQUIRE_ERR:", Duration::from_secs(10));
+        assert!(
+            blocked_error.contains("emergency stop"),
+            "unexpected blocked-acquire error: {blocked_error}"
+        );
+        blocked.wait_success(Duration::from_secs(5));
+
+        rt.request_rearm();
+        let snapshot = test_snapshot(rt);
+        assert!(!snapshot.emergency);
+        assert_eq!(snapshot.emergency_epoch, 1);
+        assert!(!snapshot.cancelled);
+
+        let mut probe = ChildProc::spawn("one_shot", &namespace, "5000");
+        assert_eq!(probe.expect_ticket(Duration::from_secs(10)), 3);
+        probe.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        probe.expect_line("RELEASED ", Duration::from_secs(5));
+        probe.wait_success(Duration::from_secs(5));
+        let snapshot = test_snapshot(rt);
+        assert!(!snapshot.owner_active);
+        assert_eq!(snapshot.emergency_epoch, 1);
+    }
+
+    #[test]
+    fn multi_process_emergency_epoch_gates_new_owner_until_cancelled_owner_releases() {
+        let namespace = unique_test_namespace("epoch");
+        let rt = test_runtime(&namespace);
+        let mut owner = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        assert_eq!(owner.expect_ticket(Duration::from_secs(10)), 1);
+        owner.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        let snapshot = test_snapshot(rt);
+        assert_eq!(snapshot.emergency_epoch, 0);
+        assert_eq!(snapshot.owner_batch_epoch, 0);
+
+        rt.request_emergency();
+        rt.request_rearm();
+        let snapshot = test_snapshot(rt);
+        assert!(!snapshot.emergency);
+        assert_eq!(snapshot.emergency_epoch, 1);
+        assert_eq!(snapshot.owner_ticket, 1);
+        assert_eq!(snapshot.owner_batch_epoch, 0);
+        assert!(
+            snapshot.cancelled && rt.is_cancelled(),
+            "old owner must stay cancelled after rearm until release"
+        );
+
+        let mut post_rearm_waiter = ChildProc::spawn("one_shot", &namespace, "20000");
+        let snapshot = wait_for_snapshot(
+            rt,
+            "post-rearm waiter queued behind old owner",
+            Duration::from_secs(5),
+            |s| s.queued_tickets == vec![2],
+        );
+        assert!(snapshot.owner_active);
+        assert_eq!(snapshot.owner_ticket, 1);
+
+        owner.send_line("checkpoint");
+        let old_error = owner.expect_line("CHECKPOINT_ERR:", Duration::from_secs(5));
+        assert!(
+            old_error.contains("cancelled by an emergency stop"),
+            "unexpected post-rearm old-owner error: {old_error}"
+        );
+
+        owner.send_line("release");
+        owner.expect_line("RELEASED", Duration::from_secs(5));
+        owner.wait_success(Duration::from_secs(5));
+
+        assert_eq!(post_rearm_waiter.expect_ticket(Duration::from_secs(10)), 2);
+        post_rearm_waiter.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        post_rearm_waiter.expect_line("RELEASED ", Duration::from_secs(5));
+        post_rearm_waiter.wait_success(Duration::from_secs(5));
+
+        let snapshot = test_snapshot(rt);
+        assert!(!snapshot.owner_active);
+        assert_eq!(snapshot.queue_len, 0);
+        assert_eq!(snapshot.emergency_epoch, 1);
+        assert!(!snapshot.cancelled);
+    }
+
+    #[test]
+    fn multi_process_crash_recovery_reaps_dead_owner_for_live_waiter() {
+        let namespace = unique_test_namespace("owner-crash");
+        let rt = test_runtime(&namespace);
+        let mut owner = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        assert_eq!(owner.expect_ticket(Duration::from_secs(10)), 1);
+        owner.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        let owner_pid = owner.id();
+
+        let mut waiter = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        let snapshot = wait_for_snapshot(
+            rt,
+            "waiter queued behind owner",
+            Duration::from_secs(5),
+            |s| s.queued_tickets == vec![2],
+        );
+        assert_eq!(snapshot.owner_pid, owner_pid);
+        assert_eq!(snapshot.owner_ticket, 1);
+
+        // Force process death without Rust Drop: shared state still names the dead owner.
+        owner.kill_now();
+
+        let snapshot = wait_for_snapshot(
+            rt,
+            "dead owner reaped and live waiter promoted",
+            Duration::from_secs(10),
+            |s| {
+                s.owner_active
+                    && s.owner_pid == waiter.id()
+                    && s.owner_ticket == 2
+                    && s.queue_len == 0
+            },
+        );
+        assert_eq!(snapshot.owner_batch_epoch, 0);
+        assert_eq!(waiter.expect_ticket(Duration::from_secs(10)), 2);
+        waiter.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        waiter.send_line("release");
+        waiter.expect_line("RELEASED", Duration::from_secs(5));
+        waiter.wait_success(Duration::from_secs(5));
+
+        let snapshot = test_snapshot(rt);
+        assert!(!snapshot.owner_active);
+        assert_eq!(snapshot.queue_len, 0);
+        assert!(!snapshot.cancelled);
+
+        let mut probe = ChildProc::spawn("one_shot", &namespace, "5000");
+        assert_eq!(probe.expect_ticket(Duration::from_secs(10)), 3);
+        probe.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        probe.expect_line("RELEASED ", Duration::from_secs(5));
+        probe.wait_success(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn multi_process_crash_recovery_reaps_dead_waiter_without_blocking_queue() {
+        let namespace = unique_test_namespace("waiter-crash");
+        let rt = test_runtime(&namespace);
+        let mut owner = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        assert_eq!(owner.expect_ticket(Duration::from_secs(10)), 1);
+        owner.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+
+        let mut dead_waiter = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        wait_for_snapshot(rt, "first waiter queued", Duration::from_secs(5), |s| {
+            s.queued_tickets == vec![2]
+        });
+        let mut live_waiter = ChildProc::spawn("acquire_hold", &namespace, "20000");
+        wait_for_snapshot(rt, "second waiter queued", Duration::from_secs(5), |s| {
+            s.queued_tickets == vec![2, 3]
+        });
+
+        // Kill the older waiter without dropping its Batch; ticket 2 stays stale until reaped.
+        dead_waiter.kill_now();
+
+        owner.send_line("release");
+        owner.expect_line("RELEASED", Duration::from_secs(5));
+        owner.wait_success(Duration::from_secs(5));
+
+        // The live waiter must reap dead ticket 2 and still be granted its own ticket 3.
+        assert_eq!(live_waiter.expect_ticket(Duration::from_secs(10)), 3);
+        live_waiter.expect_line("CHECKPOINT_OK", Duration::from_secs(5));
+        let snapshot = test_snapshot(rt);
+        assert!(snapshot.owner_active);
+        assert_eq!(snapshot.owner_pid, live_waiter.id());
+        assert_eq!(snapshot.owner_ticket, 3);
+        assert_eq!(snapshot.queue_len, 0);
+
+        live_waiter.send_line("release");
+        live_waiter.expect_line("RELEASED", Duration::from_secs(5));
+        live_waiter.wait_success(Duration::from_secs(5));
+        let snapshot = test_snapshot(rt);
+        assert!(!snapshot.owner_active);
+        assert_eq!(snapshot.queue_len, 0);
+        assert!(!snapshot.cancelled);
     }
 }

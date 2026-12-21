@@ -94,6 +94,7 @@ struct OverlayGlobal {
     source: Mutex<String>,
     tx: Mutex<Option<Sender<Cmd>>>,
     controls_started: AtomicBool,
+    runtime_started: AtomicBool,
 }
 
 static OVERLAY: OnceLock<OverlayGlobal> = OnceLock::new();
@@ -104,6 +105,7 @@ fn global() -> &'static OverlayGlobal {
         source: Mutex::new("JUMP".to_string()),
         tx: Mutex::new(None),
         controls_started: AtomicBool::new(false),
+        runtime_started: AtomicBool::new(false),
     })
 }
 
@@ -162,9 +164,32 @@ fn env_disables_overlay() -> bool {
 /// the safety control panel. `JUMP_OVERLAY=0` hides only the decorative activity overlay; native
 /// Pause / Continue / Emergency stop / Reactivate manually controls are always started.
 pub fn enable(source: &str) {
-    let overlay_off = env_disables_overlay();
     let g = global();
     *lock(&g.source) = friendly_source_name(source);
+    start_runtime();
+}
+
+/// Starts the decorative overlay (unless disabled by `JUMP_OVERLAY`) and the native safety
+/// control panel lazily on first use, preserving the current source label and without spawning
+/// any desktop threads if they were never started. Safe to call repeatedly.
+pub fn ensure_started() {
+    let g = global();
+    if g.runtime_started
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        start_runtime_inner();
+    }
+}
+
+fn start_runtime() {
+    global().runtime_started.store(true, Ordering::Release);
+    start_runtime_inner();
+}
+
+fn start_runtime_inner() {
+    let overlay_off = env_disables_overlay();
+    let g = global();
     g.enabled.store(!overlay_off, Ordering::Relaxed);
     // Safety controls are independent from the decorative overlay and ignore JUMP_OVERLAY.
     ensure_control_thread();
@@ -183,6 +208,11 @@ pub fn disable() {
 
 pub fn is_enabled() -> bool {
     global().enabled.load(Ordering::Relaxed)
+}
+
+/// True once `enable` or `ensure_started` has started the overlay/control runtime.
+pub fn is_started() -> bool {
+    global().runtime_started.load(Ordering::Acquire)
 }
 
 /// Changes the source label (e.g. when receiving `clientInfo` from the MCP client).
