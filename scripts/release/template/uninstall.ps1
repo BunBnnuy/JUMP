@@ -1,11 +1,11 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Per-user uninstaller for JUMP v0.0.1 (Windows x64).
+    Per-user uninstaller for JUMP v0.0.2 (Windows x64).
 
 .DESCRIPTION
-    Removes only the files owned by the JUMP 0.0.1 installation under
-    %LOCALAPPDATA%\JUMP\0.0.1. Ownership is established by the installation
+    Removes only the files owned by the JUMP 0.0.2 installation under
+    %LOCALAPPDATA%\JUMP\0.0.2. Ownership is established by the installation
     manifest and per-file SHA-256 hashes created by install.ps1.
 
     The uninstaller never kills processes, never removes shared files such as

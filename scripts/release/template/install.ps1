@@ -1,11 +1,11 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Per-user installer for JUMP v0.0.1 (Windows x64).
+    Per-user installer for JUMP v0.0.2 (Windows x64).
 
 .DESCRIPTION
     Installs the bundled jump.exe into a new version-specific folder under
-    %LOCALAPPDATA%\JUMP\0.0.1. No administrator rights, network access, Rust
+    %LOCALAPPDATA%\JUMP\0.0.2. No administrator rights, network access, Rust
     toolchain, or .env file are required.
 
     The installer never overwrites an existing folder, never stops processes,

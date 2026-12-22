@@ -1,6 +1,6 @@
 //! JUMP agent harness: tool-calling loop against OpenCode's OpenAI-compatible API.
 //!
-//! Uses exactly the same `execute` / `help` contract as the MCP server, but runs
+//! Uses the same `execute` / `help` / `starting` / `done` contract as the MCP server, but runs
 //! in-process for quick testing of computer-use models.
 
 use std::collections::{HashMap, HashSet};
@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use jump_codemode::{HELP_TEXT, RunOptions, RunOutput, run_script};
-use jump_core::Controller;
+use jump_core::{Controller, overlay};
 
 pub const DEFAULT_MODEL: &str = "deepseek-v4.1-flash-fast";
 const USER_AGENT: &str = "JUMP-agent/0.1";
@@ -151,8 +151,10 @@ How it works:
 - `execute({ code, timeoutMs? })` runs JavaScript in a sandbox with a global `jump` API. Top-level `await` works. Return a string (or JSON value) at the end.
 - A single tool result can contain text plus screenshots attached by calling `await jump.screenshot()`. Screenshots appear to you as images in the tool result.
 - `help` is a separate tool returning the full API reference; inside an `execute` script you can also call `jump.help()` (returns a Promise<string>) or `help()`. Use it if unsure about a signature or option.
+- `starting` and `done` are separate lifecycle tools. Call `starting` once before your first desktop operation and call `done` when you finish (or abort/return control). `starting` keeps JUMP's on-screen indicator and Pause/Emergency stop controls visible between calls while you think; `done` releases the hold promptly. They are optional (execute works without them), and emergency stop clears the hold until manual reactivation.
 
 Critical rules:
+0. Lifecycle: for multi-call desktop work, call the `starting` tool before the first `execute` call and call the `done` tool when done, before your final response (including when a task fails or is aborted). Do not use `done` until you are actually returning control.
 1. Batch a COMPLETE flow into ONE execute call: launch -> waitForWindow -> inspect/fill/submit -> waitForWindow/observe -> verify. Every extra model turn costs seconds; never call execute once per action.
 2. Prefer text over pixels. For accessible apps (Win32, WinForms, WPF, UWP, Electron) call `jump.uia.tree({window?, role?, name?, interactiveOnly?, includeText?})` to discover inputs/buttons as text: `{id, role:"edit"|"button"|"combobox"|"text"|..., name, value?, rect}` (duplicates/chrome are filtered out automatically). Act with `jump.uia.setValue(id, text)`, `jump.uia.click(id)`, `jump.uia.invoke(id)`, or high-level `jump.uia.fill(label, text)` (label -> nearest field), `jump.uia.clickText("Guardar")`, `jump.uia.find({role:"button", name:"Aceptar"})`. Ids belong to the last tree/query call: after the UI changes (login, new dialog, tab) call `jump.uia.tree()` again on the new window. If UIA is unhelpful for a custom-drawn app, fall back to screenshots.
 3. Screenshots are expensive; capture ONLY what you need: `jump.screenshot({window: id | "title" | /regex/})` captures just that window, and `{window, region:{x,y,width,height}}` captures a sub-area relative to it. Full monitor/desktop shots are a last resort. Attach at most what you must look at (max 8 per call); old screenshots are dropped from history. While active, the on-screen indicator outline highlights only the window/region being captured on a region/window capture.
@@ -174,6 +176,7 @@ Quick API reference (use help() for full details):
 - jump.waitForWindow(selector, {timeoutMs?, pollMs?}); jump.waitForWindowClosed(selector); jump.waitForFocus(selector); jump.waitForElement(target, opts); jump.waitForValue(target, value, opts); jump.actAndVerify(actionFn, {expect?, ...}); jump.observe(actionFn, opts) / jump.mark() + jump.waitForChange({since, timeoutMs?}); jump.wait(ms)
 - jump.flows.list() / jump.flows.save(name, code, {description}) / jump.flows.run(name, args) / jump.flows.read(name) / jump.flows.remove(name)
 - jump.apps(query?) -> {apps, count, total}; jump.state(); jump.monitors(); jump.clipboard.read(); jump.clipboard.write(text)
+- MCP lifecycle tools (same names via MCP): starting() -> hold overlay/controls between calls; done() -> release hold and return control
 "#.to_string()
 }
 
@@ -205,6 +208,30 @@ fn tools_json() -> Value {
             "function": {
                 "name": "help",
                 "description": "Return the full JUMP `jump.*` CodeMode API reference (signatures, options, examples).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "starting",
+                "description": "Start an explicit JUMP activity hold before desktop work. Keeps the on-screen indicator and Pause/Emergency stop controls visible between execute calls (including while thinking) until done. Optional; fails while emergency stop is active. Call once before the first desktop action.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "done",
+                "description": "End the explicit JUMP activity hold started by `starting` and return control to the user. Releases the on-screen indicator promptly when no execute batch is active. Call when the task finishes, fails, or is aborted; safe/idempotent even if starting was not called or emergency stop cleared the hold.",
                 "parameters": {
                     "type": "object",
                     "properties": {},
@@ -304,6 +331,29 @@ pub async fn run_task(
     let mut final_text = String::new();
     let mut ok = false;
     let mut api_error: Option<String> = None;
+
+    struct AgentHoldGuard {
+        id: u64,
+        active: bool,
+    }
+    impl AgentHoldGuard {
+        fn release(&mut self) {
+            if self.active {
+                overlay::end_hold(self.id);
+                self.active = false;
+            }
+        }
+    }
+    impl Drop for AgentHoldGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+    let hold_id = overlay::new_holder_id();
+    let mut hold_guard = AgentHoldGuard {
+        id: hold_id,
+        active: false,
+    };
 
     for step in 1..=cfg.max_steps {
         // --- Model call ---
@@ -606,8 +656,88 @@ pub async fn run_task(
                     };
                     (text, Vec::new(), Some(log))
                 }
+                "starting" => {
+                    let (text, tool_ok) = if overlay::begin_hold(hold_id) {
+                        hold_guard.active = true;
+                        (
+                            "OK: JUMP starting acknowledged; on-screen indicator and safety controls held until done."
+                                .to_string(),
+                            true,
+                        )
+                    } else {
+                        hold_guard.active = false;
+                        (
+                            "ERROR: JUMP activity cannot start while emergency stop is active (or shared control state is unavailable); click Reactivate manually before starting again"
+                                .to_string(),
+                            false,
+                        )
+                    };
+                    print_line(
+                        &cfg,
+                        &format!(
+                            "step {step} | LLM {:.0}ms | starting | {} | {} chars | tokens {}>{}",
+                            llm_elapsed,
+                            if tool_ok { "ok" } else { "ERROR" },
+                            text.chars().count(),
+                            prompt_tokens,
+                            completion_tokens
+                        ),
+                    );
+                    let log = StepLog {
+                        step,
+                        tool: "starting".to_string(),
+                        code: None,
+                        timeout_ms: None,
+                        model_ms: llm_elapsed,
+                        tool_ms: 0.0,
+                        ok: tool_ok,
+                        text_chars: text.chars().count(),
+                        images: Vec::new(),
+                        error: if tool_ok { None } else { Some(text.clone()) },
+                        output_preview: Some(text.chars().take(600).collect()),
+                        prompt_tokens,
+                        completion_tokens,
+                        finish_reason: finish_reason.clone(),
+                    };
+                    (text, Vec::new(), Some(log))
+                }
+                "done" => {
+                    hold_guard.release();
+                    overlay::end_hold(hold_id);
+                    let text = "OK: JUMP done acknowledged; on-screen indicator released and control returned."
+                        .to_string();
+                    print_line(
+                        &cfg,
+                        &format!(
+                            "step {step} | LLM {:.0}ms | done | {} chars | tokens {}>{}",
+                            llm_elapsed,
+                            text.chars().count(),
+                            prompt_tokens,
+                            completion_tokens
+                        ),
+                    );
+                    let log = StepLog {
+                        step,
+                        tool: "done".to_string(),
+                        code: None,
+                        timeout_ms: None,
+                        model_ms: llm_elapsed,
+                        tool_ms: 0.0,
+                        ok: true,
+                        text_chars: text.chars().count(),
+                        images: Vec::new(),
+                        error: None,
+                        output_preview: Some(text.chars().take(600).collect()),
+                        prompt_tokens,
+                        completion_tokens,
+                        finish_reason: finish_reason.clone(),
+                    };
+                    (text, Vec::new(), Some(log))
+                }
                 other => {
-                    let text = format!("Unknown tool {other:?}. Available tools: execute, help.");
+                    let text = format!(
+                        "Unknown tool {other:?}. Available tools: execute, help, starting, done."
+                    );
                     print_line(&cfg, &format!("step {step} | unknown tool {other:?}"));
                     let log = StepLog {
                         step,

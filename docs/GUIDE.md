@@ -1,7 +1,8 @@
 # JUMP — Just Use My PC
 
 A **computer-use MCP server for Windows**, written in Rust, focused on speed and **CodeMode**:
-instead of dozens of atomic tools, JUMP exposes only two MCP tools (`execute` and `help`). The
+instead of dozens of atomic tools, JUMP exposes only two CodeMode MCP tools (`execute` and `help`)
+plus two optional display-lifecycle tools (`starting` and `done`). The
 model writes JavaScript that orchestrates the global `jump.*` API inside a QuickJS sandbox: in a
 single call it can launch an app, wait for its window, type, click, verify with a screenshot, and
 return text + images.
@@ -149,8 +150,10 @@ Every host operation is checked before dispatch, including `help`, `log`, and ne
 
 MCP request metadata, tool arguments, `clientInfo`, window titles, and screen content never
 select or elevate the profile. A client-reported name is only a sanitized, bounded display label
-marked as reported and unverified. Invalid `execute`/`help` arguments and oversized requests are
-rejected by the MCP server; policy enforcement also re-runs inside CodeMode for every operation.
+marked as reported and unverified. Invalid `execute`/`help`/`starting`/`done` arguments and
+oversized requests are rejected by the MCP server; policy enforcement also re-runs inside CodeMode
+for every operation. `starting`/`done` are UI lifecycle tools, not CodeMode host operations: they do
+not need a `JUMP_ALLOWED_OPS` entry and never grant desktop permissions.
 
 ### Process environment reference
 
@@ -163,7 +166,8 @@ rejected by the MCP server; policy enforcement also re-runs inside CodeMode for 
 | `JUMP_FLOWS_DIR` | `.jump/flows` | Saved-flow directory. The path and its files must not contain reparse points/symlinks. |
 | `JUMP_OVERLAY` | `1` | `0`/`false`/`off`/`no` hides only the decorative activity overlay. Native safety controls still start. |
 | `JUMP_SOURCE_APP` | auto | Display-only source name; otherwise the client-reported label is used. |
-| `JUMP_OVERLAY_GRACE_MS` | `5000` | Decorative overlay linger time after a batch (clamped 500–60000 ms). |
+| `JUMP_OVERLAY_GRACE_MS` | `5000` | Decorative overlay linger time after a batch when no explicit `starting` hold is active (clamped 500-60000 ms). |
+| `JUMP_OVERLAY_SHOW_ACTIONS` | `0` | Recent-actions log is hidden by default; `1`/`true`/`yes`/`on` explicitly shows it (controls still appear while actionable). |
 | `JUMP_OVERLAY_SHOW_IN_CAPTURE` | `0` | Debug only: shows the decorative layer in captures; safety controls remain excluded. |
 | `JUMP_CAPTURE` | `auto` | Capture backend: `auto` (DXGI with GDI fallback), `dxgi`, or `gdi`. |
 | `JUMP_TRANSPORT` | unset (`stdio` default) | Optional transport selection set by the HTTP launcher (`http`). |
@@ -243,20 +247,35 @@ eliminate OS-level TOCTOU races.
   DXGI capture restores its cache lazily. CodeMode never takes automatic screenshots and does not
   persist returned images to disk; explicit `jump.screenshot` calls attach images only when
   requested, and callers (MCP/agent/REPL/doctor) own how returned images are delivered or saved.
-- **On-screen safety controls:** the activity overlay (blue border, pill label, recent-actions
-  panel, cursor ripples) integrates the mouse-operated `Pause`, `Continue`, `Emergency stop`, and
-  `Reactivate manually` buttons directly in its actions panel. They are visible only while a
-  batch is active or while a pause/emergency latch needs user action — there is no separate
-  always-on control window. When paused or emergency-stopped, the overlay stays visible even if
-  `JUMP_OVERLAY=0` (or `overlay::disable()`) or after the activity grace period, so the user can
-  resume or reactivate manually. Mouse input passes through the overlay everywhere except the
-  visible buttons (`WM_NCHITTEST` returns `HTTRANSPARENT` elsewhere), clicks on those buttons do
-  not trigger the physical-takeover hook, and the overlay is excluded from captures. The pill
-  label carries the client identity marked as reported by the client, not verified, and guidance
-  lines explain paused/emergency states; raw status, elevation and profile are not shown.
+- **On-screen safety controls:** the activity overlay (blue border, pill label, optional
+  recent-actions panel, cursor ripples) integrates the mouse-operated `Pause`, `Continue`,
+  `Emergency stop`, and `Reactivate manually` buttons directly in its panel. They are visible only
+  while a batch is active, an explicit `starting` hold is active, or a pause/emergency latch needs
+  user action - there is no separate always-on control window. The recent-actions log is hidden by
+  default; set `JUMP_OVERLAY_SHOW_ACTIONS=1`/`true`/`yes`/`on` in the trusted launcher environment
+  to show it. With it hidden, only the compact controls panel is drawn while actionable. When
+  paused or emergency-stopped, the overlay stays visible even if `JUMP_OVERLAY=0` (or
+  `overlay::disable()`) or after the activity grace period, so the user can resume or reactivate
+  manually. Mouse input passes through the overlay everywhere except the visible buttons
+  (`WM_NCHITTEST` returns `HTTRANSPARENT` elsewhere), clicks on those buttons do not trigger the
+  physical-takeover hook, and the overlay is excluded from captures. The pill label carries the
+  client identity marked as reported by the client, not verified, and guidance lines explain
+  paused/emergency states; raw status, elevation and profile are not shown.
 - The overlay redacts typed text and UIA values to character counts and applies
   defense-in-depth redaction to action text. `JUMP_OVERLAY=0` hides the overlay during normal
   activity; a paused or emergency-stopped state still shows it with the control buttons.
+- **Explicit `starting`/`done` activity hold:** call the optional MCP tools `starting()` before the
+  first desktop operation and `done()` when finished or returning control. `starting` keeps the
+  on-screen indicator and safety controls visible between `execute` calls (including while the model
+  thinks) until `done` releases the hold promptly when no batch is active; it is idempotent per
+  session, does not acquire desktop control or block `execute`, and is optional (clients that never
+  call it keep the existing per-batch overlay/grace behavior). Emergency stop clears all explicit
+  holds; `starting` fails while automation is suspended by emergency stop / a cancelled batch and
+  must be called again after manual reactivation. Session-bound servers (stdio/HTTP sessions) release
+  leftover holds when the session/service ends; stateless HTTP requests share one process-wide hold
+  released by `done`, emergency stop, or process exit. A client that keeps a session open and never
+  calls `done` leaves the hold active until session end or emergency stop. The hold never survives
+  process termination.
 - **Limits:** scripts are limited to 64 KiB (`MAX_SCRIPT_BYTES`), `timeoutMs` to 100–600000 ms
   (default 30000), attached images to 8 per call with a 4 MiB raw-JPEG per-image budget and an
   8 MiB total raw-JPEG budget per batch, and the MCP server accepts at most 8 in-flight
@@ -361,11 +380,21 @@ Exposed tools:
   `{ok, result, error, logs, images, timings, id, state, errorInfo}`; `isError: true` on
   failures. Limits: 64 KiB script, timeout 100–600000 ms (default 30000), 8 attached images.
 - `help()` → full `jump.*` reference plus the active server policy, effective profile/allowlist,
-  operation tiers, request limits, and execution grants.
+  operation tiers, lifecycle tools, request limits, and execution grants.
+- `starting()` → optional explicit activity hold; keeps the on-screen indicator and
+  Pause/Continue/Emergency stop/Reactivate controls visible between calls while the model thinks.
+  Structured result `{ok: true, active: true, overlayEnabled}`. Fails while emergency stop / a
+  cancelled batch is suspending automation; idempotent per session. It is a UI lifecycle tool, not
+  a CodeMode host operation, so it requires no `JUMP_ALLOWED_OPS` entry and grants no permissions.
+- `done()` → releases the explicit hold and returns control promptly when no batch is active;
+  safe and idempotent even if `starting` was not called or emergency stop already cleared it.
+  Structured result `{ok: true, active: false}`.
 
 The `help` tool and `jump.help()` report the policy/control state read from the environment.
-Unknown JSON fields in `execute`/`help` arguments are rejected. MCP annotations mark `execute`
-as destructive/not read-only and `help` as read-only.
+Unknown JSON fields in `execute`/`help`/`starting`/`done` arguments are rejected. MCP annotations
+mark `execute` as destructive/not read-only, `help` as read-only, and `starting`/`done` as
+non-destructive/idempotent. `starting`/`done` are optional lifecycle tools and do not change the
+`execute`/`help` contract or require `JUMP_ALLOWED_OPS` entries.
 
 API reference: [`crates/jump-codemode/src/help.md`](../crates/jump-codemode/src/help.md).
 
@@ -528,7 +557,9 @@ same CodeMode sandbox with policy checks on nested operations. Flow names are va
   `%LOCALAPPDATA%\JUMP\apps-cache.json` unless running elevated; use `jump apps --refresh` or
   `jump.apps(query, {refresh:true})` to rescan.
 - **Pause and stop shortcuts:** click `Pause`, `Continue`, `Emergency stop`, or `Reactivate
-  manually` in the activity overlay panel (visible while a batch is active or paused/stopped).
+  manually` in the activity overlay panel (visible while a batch or explicit `starting` hold is
+  active or paused/stopped). The recent-actions log is hidden by default; set
+  `JUMP_OVERLAY_SHOW_ACTIONS=1` explicitly to show it.
   Physical `Ctrl+Alt+Pause` triggers the emergency stop; any physical keyboard/mouse activity
   during a batch latches a takeover pause that requires `Continue` and an unchanged foreground
   window.

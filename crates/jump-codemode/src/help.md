@@ -1,6 +1,8 @@
 # JUMP CodeMode API (`jump.*`)
 
-JUMP — Just Use My Pc exposes two MCP tools over stdio: `execute({ code, timeoutMs? })` and `help()`.
+JUMP - Just Use My Pc exposes four MCP tools over stdio or Streamable HTTP: the two CodeMode
+tools `execute({ code, timeoutMs? })` and `help()`, plus the optional lifecycle tools `starting()`
+and `done()`.
 `execute` runs JavaScript in a sandbox (QuickJS) with a single global: `jump`. Top-level `await` works.
 Return a string (or any JSON-serializable value) as the final result. `console.log(...)` output is captured
 and appended to the result. No general filesystem/network/process access exists inside the script; only the
@@ -16,6 +18,31 @@ Console logs are capped at 200 entries / 2,000 chars each / 16,000 total; result
 `text` at 32,000 chars, and errors at 8,000 chars. The MCP server accepts at most 8 in-flight `execute`
 requests and rejects excess requests as busy rather than queueing them. Unknown request fields are rejected.
 Calls to `jump.*` are serialized and synchronous under the hood.
+
+## Explicit start/finish lifecycle (`starting` / `done`)
+
+Use the MCP lifecycle tools when a task spans multiple `execute` calls or model turns:
+
+- `starting()` -> `OK: JUMP starting acknowledged; ...` with structured `{ok:true, active:true, overlayEnabled}`.
+  Call it before the first desktop operation. It holds JUMP's on-screen indicator and the native
+  Pause/Continue/Emergency stop/Reactivate controls visible between calls, including while the model is
+  thinking, until `done` is called. It is idempotent per session and does not acquire desktop control or
+  block `execute` batches.
+- `done()` -> `OK: JUMP done acknowledged; ...` with structured `{ok:true, active:false}`. Call it when the
+  task finishes, fails, or is aborted, before returning control to the user. It releases the hold immediately
+  when no execute batch is active (an active batch still keeps the overlay until it finishes) and is safe and
+  idempotent even if `starting` was never called or emergency stop already cleared the hold.
+
+The commands are optional and preserve compatibility: `execute` and `help` remain unchanged, older clients can
+ignore `starting`/`done`, and an `execute` batch without an explicit hold still shows the overlay for the batch
+plus the grace period (`JUMP_OVERLAY_GRACE_MS`, default 5000 ms). The hold is display/lifecycle state only; it
+never grants permissions and never bypasses policy checks. Emergency stop (overlay button or physical
+`Ctrl+Alt+Pause`) clears all explicit holds; `starting` fails with a tool error while automation is suspended by
+emergency stop / a cancelled batch, and after manual `Reactivate manually` you must call `starting` again.
+Session-bound MCP servers release a leftover hold when the session/service ends; stateless HTTP requests share
+one process-wide hold released by `done`, emergency stop, or process exit. A session-bound client that keeps the
+session open and never calls `done` leaves the hold active until session end or emergency stop. The hold does not
+survive closing the server process.
 
 ## Permissions (trusted launcher only)
 
@@ -408,11 +435,14 @@ await jump.flows.remove("bloc-escribir") // -> { removed: true|false }
   checkpoint with `cancelled`; new acquisitions are rejected. `Reactivate manually` (rearm) clears the emergency
   latch and pause flags, but never revives a cancelled batch and never preempts a live owner that has not released
   yet.
-- **On-screen controls:** the activity overlay (pill with the client label marked reported/unverified, plus the
-  recent-actions panel) draws mouse-operated `Pause`, `Continue`, `Emergency stop`, and `Reactivate manually`
-  buttons inside the actions panel only while a batch is active or a pause/emergency latch needs action — there
-  is no separate always-on control window. When paused or emergency-stopped the overlay stays visible even with
-  `JUMP_OVERLAY=0` / `overlay::disable()` or after the activity grace period, so the buttons stay reachable.
+- **On-screen controls:** the activity overlay (pill with the client label marked reported/unverified, plus an
+  optional recent-actions panel hidden by default; set `JUMP_OVERLAY_SHOW_ACTIONS=1`/`true`/`yes`/`on` in the
+  trusted launcher environment to show recent actions) draws mouse-operated `Pause`, `Continue`, `Emergency stop`,
+  and `Reactivate manually` buttons inside the panel only while a batch is active, an explicit `starting` hold is
+  active, or a pause/emergency latch needs action - there is no separate always-on control window. With the action
+  log hidden, the panel is a compact controls-only panel while actionable and absent when idle. When paused or
+  emergency-stopped the overlay stays visible even with `JUMP_OVERLAY=0` / `overlay::disable()` or after the
+  activity grace period, so the buttons stay reachable. Emergency stop clears explicit `starting` holds.
   Mouse input passes through the overlay except over the visible buttons, clicks on those buttons do not trigger
   the physical-takeover hook, and the overlay is excluded from captures. Buttons do not take keyboard focus and
   enablement is heuristic from status text. `Pause` and `Continue` are mouse-operated overlay buttons only;
@@ -436,7 +466,8 @@ await jump.flows.remove("bloc-escribir") // -> { removed: true|false }
   control batch, calling the controller, or touching overlay/desktop hooks.
 - **Per-batch cleanup:** every managed execution path (success, JS error, timeout, cancellation, runtime/context
   init error, unwinding) releases owned inputs, calls `Controller::finish_batch()` (drops cached DXGI frames and
-  clears the UIA snapshot cache), drops the control batch, ends overlay activity, and clears host logs, images,
+  clears the UIA snapshot cache), drops the control batch, ends the per-batch overlay activity (an explicit
+  `starting` hold remains active until `done`, emergency stop, or session/server end), and clears host logs, images,
   marks, coordinate space, and UIA selection. No automatic screenshots are taken; explicitly attached images are
   in-memory only for the current call and are never persisted to disk by CodeMode or the MCP server. The MCP
   server returns attached images in the tool result (base64 content with image count metadata); the calling

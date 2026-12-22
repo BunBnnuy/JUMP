@@ -31,11 +31,15 @@ const REPORTED_CLIENT_PREFIX: &str = "Reported: ";
 const MAX_REPORTED_CLIENT_CHARS: usize =
     MAX_OVERLAY_SOURCE_CHARS - REPORTED_CLIENT_PREFIX.len();
 
-const EXECUTE_DESCRIPTION: &str = "Execute JavaScript in the JUMP CodeMode sandbox (QuickJS) with the global `jump` API to control a real Windows desktop: batch a whole flow (launch, wait, inspect, fill, click, verify) in one call, then return a concise string/JSON. Top-level `await` works. Prefer `jump.uia.tree({window, role?, name?, interactiveOnly?})` + `jump.uia.click/setValue/fill/clickText/find` to locate and act on fields/buttons without screenshots, and `jump.screenshot({window, region?})` to capture only the window/area you need. Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`; `jump.launch(app, {waitForWindow})` combines launch+wait. Saved reusable flows live in `jump.flows.list/run/save`. Attached screenshots are returned as images in order. Coordinates for jump.click/move/drag/scroll are pixels of the last attached screenshot; pass {screen:true} for physical screen pixels. Call `help` for the complete API reference and the active server policy. Limits: script up to 64 KiB, timeout 30 s by default (100..600000 ms), 8 attached screenshots per call. Permissions come only from the trusted process environment (JUMP_PROFILE=observe|supervised|autonomous, optional JUMP_ALLOWED_OPS); request metadata and clientInfo never grant permissions.";
+const EXECUTE_DESCRIPTION: &str = "Execute JavaScript in the JUMP CodeMode sandbox (QuickJS) with the global `jump` API to control a real Windows desktop: batch a whole flow (launch, wait, inspect, fill, click, verify) in one call, then return a concise string/JSON. Top-level `await` works. Prefer `jump.uia.tree({window, role?, name?, interactiveOnly?})` + `jump.uia.click/setValue/fill/clickText/find` to locate and act on fields/buttons without screenshots, and `jump.screenshot({window, region?})` to capture only the window/area you need. Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`; `jump.launch(app, {waitForWindow})` combines launch+wait. Saved reusable flows live in `jump.flows.list/run/save`. Attached screenshots are returned as images in order. Coordinates for jump.click/move/drag/scroll are pixels of the last attached screenshot; pass {screen:true} for physical screen pixels. Call `help` for the complete API reference and the active server policy. For multi-call work, call `starting` before the first desktop call and `done` when finished or returning control; `starting` keeps the on-screen indicator and safety controls visible between calls while you think, and `done` releases the hold (optional: execute works unchanged without them). Limits: script up to 64 KiB, timeout 30 s by default (100..600000 ms), 8 attached screenshots per call. Permissions come only from the trusted process environment (JUMP_PROFILE=observe|supervised|autonomous, optional JUMP_ALLOWED_OPS); request metadata and clientInfo never grant permissions.";
 
-const HELP_DESCRIPTION: &str = "Return the full JUMP CodeMode API reference for the global `jump` object (capture, mouse, keyboard, windows, apps, state, clipboard, UIA filters/helpers, conditional waits, saved flows, options and examples) plus the active MCP server policy, operation tiers and request limits.";
+const HELP_DESCRIPTION: &str = "Return the full JUMP CodeMode API reference for the global `jump` object (capture, mouse, keyboard, windows, apps, state, clipboard, UIA filters/helpers, conditional waits, saved flows, options and examples) plus the active MCP server policy, operation tiers, lifecycle tools (`starting`/`done`) and request limits.";
 
-const SERVER_INSTRUCTIONS: &str = "JUMP (Just Use My PC) provides CodeMode computer use for Windows. Call `execute` with JavaScript that uses the global `jump` API to perform actions and capture screenshots; call `help` for the full API reference and active policy. Batch a complete flow per `execute` call. Prefer text over pixels: use `jump.uia.tree({window, role?, name?, interactiveOnly?})` / `jump.uia.find` + `jump.uia.click/setValue/fill/clickText` to locate and act on inputs/buttons without screenshots, and capture only the window or sub-region you need with `jump.screenshot({window, region?})`. Coordinates default to the pixel space of the last attached screenshot (use {screen:true} for physical pixels). Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`, `jump.observe`; `jump.launch(app, {waitForWindow})` combines launch+wait. Keep output concise, attach only screenshots you must see, and reuse saved recipes with `jump.flows`. The desktop UI may be in Spanish. Permissions are controlled only by the trusted launcher environment (JUMP_PROFILE defaults to observe; JUMP_ALLOWED_OPS optionally narrows or grants operations as documented by `help`). MCP client metadata, clientInfo and tool arguments cannot change the profile, hide on-screen safety controls or grant permissions. Scripts are limited to 64 KiB and timeouts to 100..600000 ms.";
+const STARTING_DESCRIPTION: &str = "Start an explicit JUMP activity hold. Keeps the on-screen indicator and the Pause/Continue/Emergency stop controls visible between execute calls (including while the model is thinking) until `done` is called or the session ends. Call before the first desktop action. Idempotent per session. Optional: `execute` works without it. Fails without latching while an emergency stop is active; emergency stop clears the hold.";
+
+const DONE_DESCRIPTION: &str = "End the explicit JUMP activity hold started by `starting` and return control to the user. Releases the on-screen indicator promptly when no execute batch is still active. Call when the task finishes, fails, or is aborted; safe and idempotent even if `starting` was not called or emergency stop already cleared the hold.";
+
+const SERVER_INSTRUCTIONS: &str = "JUMP (Just Use My PC) provides CodeMode computer use for Windows. Call `execute` with JavaScript that uses the global `jump` API to perform actions and capture screenshots; call `help` for the full API reference and active policy. For multi-call desktop work, call the `starting` tool before your first desktop operation and call `done` when you finish or return control to the user (including on failure/abort); `starting` keeps the on-screen indicator and Pause/Emergency stop controls visible between tool calls while you think, and `done` releases that hold. `starting`/`done` are optional lifecycle tools: `execute` still works without them, existing clients stay compatible, and emergency stop clears the hold until manual reactivation. Batch a complete flow per `execute` call. Prefer text over pixels: use `jump.uia.tree({window, role?, name?, interactiveOnly?})` / `jump.uia.find` + `jump.uia.click/setValue/fill/clickText` to locate and act on inputs/buttons without screenshots, and capture only the window or sub-region you need with `jump.screenshot({window, region?})`. Coordinates default to the pixel space of the last attached screenshot (use {screen:true} for physical pixels). Wait on conditions instead of fixed sleeps: `jump.waitForElement`, `jump.waitForValue`, `jump.waitForWindow`, `jump.waitForWindowClosed`, `jump.waitForFocus`, `jump.actAndVerify`, `jump.observe`; `jump.launch(app, {waitForWindow})` combines launch+wait. Keep output concise, attach only screenshots you must see, and reuse saved recipes with `jump.flows`. The desktop UI may be in Spanish. Permissions are controlled only by the trusted launcher environment (JUMP_PROFILE defaults to observe; JUMP_ALLOWED_OPS optionally narrows or grants operations as documented by `help`). MCP client metadata, clientInfo and tool arguments cannot change the profile, hide on-screen safety controls or grant permissions. Scripts are limited to 64 KiB and timeouts to 100..600000 ms. The recent-actions visual log is hidden by default; set JUMP_OVERLAY_SHOW_ACTIONS=1 in the trusted launcher environment to show it.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -114,6 +118,14 @@ struct ExecuteReq {
 #[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct HelpReq {}
+
+#[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StartingReq {}
+
+#[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DoneReq {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Profile {
@@ -399,10 +411,149 @@ fn validate_execute_request(req: &ExecuteReq) -> Result<ValidatedExecute, String
     Ok(ValidatedExecute { timeout_ms })
 }
 
+/// Process-wide holder id used by stateless HTTP requests (which have no persistent session
+/// instance to release the hold on drop). Session-bound servers use their own unique id instead.
+const STATELESS_HOLD_ID: u64 = 0;
+
+trait HoldOps: Send + Sync {
+    fn begin(&self, holder: u64) -> bool;
+    fn end(&self, holder: u64);
+}
+
+struct OverlayHoldOps;
+
+impl HoldOps for OverlayHoldOps {
+    fn begin(&self, holder: u64) -> bool {
+        overlay::begin_hold(holder)
+    }
+
+    fn end(&self, holder: u64) {
+        overlay::end_hold(holder);
+    }
+}
+
+#[derive(Default)]
+struct ServerHoldState {
+    bound: bool,
+    chosen: Option<u64>,
+}
+
+/// Tracks the explicit `starting`/`done` overlay hold owned by one MCP server session/instance.
+/// Clones share the same `Arc<ServerHold>`; `Drop` runs when the last clone (the session/stdio
+/// server) is gone and releases the session-bound hold. All binding/start/done/drop transitions
+/// are serialized by `state` so a concurrent initialization cannot strand a hold on the shared
+/// stateless id.
+struct ServerHold<O: HoldOps = OverlayHoldOps> {
+    id: u64,
+    ops: O,
+    state: Mutex<ServerHoldState>,
+}
+
+impl ServerHold<OverlayHoldOps> {
+    fn new() -> Self {
+        Self::with_ops(OverlayHoldOps)
+    }
+}
+
+impl<O: HoldOps> ServerHold<O> {
+    fn with_ops(ops: O) -> Self {
+        Self {
+            id: overlay::new_holder_id(),
+            ops,
+            state: Mutex::new(ServerHoldState::default()),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ServerHoldState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mark_bound(&self) {
+        let mut st = self.lock_state();
+        if st.bound {
+            return;
+        }
+        st.bound = true;
+        if st.chosen == Some(STATELESS_HOLD_ID) {
+            // `starting` arrived before notifications/initialized selected the stateless holder;
+            // move it onto this session's unique holder so session cleanup releases it correctly.
+            st.chosen = None;
+            if self.ops.begin(self.id) {
+                self.ops.end(STATELESS_HOLD_ID);
+                st.chosen = Some(self.id);
+            } else {
+                // `begin` failed closed (for example emergency stop); also drop the stateless
+                // hold so nothing is left behind.
+                self.ops.end(STATELESS_HOLD_ID);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn target_id(&self) -> u64 {
+        let st = self.lock_state();
+        hold_target(st.bound, self.id)
+    }
+
+    fn start(&self) -> bool {
+        let mut st = self.lock_state();
+        let id = hold_target(st.bound, self.id);
+        if !self.ops.begin(id) {
+            st.chosen = None;
+            return false;
+        }
+        let old = st.chosen.replace(id);
+        if let Some(old) = old {
+            if old != id {
+                self.ops.end(old);
+            }
+        }
+        true
+    }
+
+    fn done(&self) {
+        let st = self.lock_state();
+        let chosen = st.chosen;
+        let target = hold_target(st.bound, self.id);
+        if let Some(old) = chosen {
+            self.ops.end(old);
+        }
+        if Some(target) != chosen {
+            self.ops.end(target);
+        }
+    }
+}
+
+fn hold_target(bound: bool, id: u64) -> u64 {
+    if bound { id } else { STATELESS_HOLD_ID }
+}
+
+impl<O: HoldOps> Drop for ServerHold<O> {
+    fn drop(&mut self) {
+        let mut st = self.lock_state();
+        let chosen = st.chosen.take();
+        let bound = st.bound;
+        if bound {
+            if let Some(old) = chosen {
+                self.ops.end(old);
+            }
+            self.ops.end(self.id);
+        } else if let Some(old) = chosen {
+            // Unbound stateless holds use STATELESS_HOLD_ID and are process-wide: dropping a
+            // per-request stateless service must not clear them. They are released by `done`,
+            // emergency stop, or process exit.
+            if old != STATELESS_HOLD_ID {
+                self.ops.end(old);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct JumpServer {
     policy: PolicySummary,
     executes: Arc<Semaphore>,
+    hold: Arc<ServerHold>,
 }
 
 /// Uses the CodeMode policy parser itself to detect a failed-closed configuration
@@ -440,7 +591,11 @@ impl JumpServer {
     }
 
     pub(crate) fn from_policy(policy: PolicySummary, executes: Arc<Semaphore>) -> Self {
-        Self { policy, executes }
+        Self {
+            policy,
+            executes,
+            hold: Arc::new(ServerHold::new()),
+        }
     }
 }
 
@@ -532,6 +687,71 @@ impl JumpServer {
     }
 
     #[tool(
+        name = "starting",
+        description = STARTING_DESCRIPTION,
+        annotations(
+            title = "Start JUMP activity hold",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn starting(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(_req): Parameters<StartingReq>,
+    ) -> CallToolResult {
+        if let Some(err) = self.policy.config_error() {
+            return tool_error(format!(
+                "ERROR: JUMP policy configuration error: {err} (all operations fail closed; fix JUMP_PROFILE / JUMP_ALLOWED_OPS in the trusted launcher environment)"
+            ));
+        }
+        apply_source_from_client_info(context.client_info());
+        if !self.hold.start() {
+            return tool_error(
+                "ERROR: JUMP activity cannot start while emergency stop is active (or shared control state is unavailable); click Reactivate manually before starting again"
+                    .to_string(),
+            );
+        }
+        let overlay_enabled = overlay::is_enabled();
+        let text = if overlay_enabled {
+            "OK: JUMP starting acknowledged; on-screen indicator and safety controls held until done."
+                .to_string()
+        } else {
+            "OK: JUMP starting acknowledged; decorative overlay is disabled (JUMP_OVERLAY=0), while pause/emergency controls still apply."
+                .to_string()
+        };
+        let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+        result.structured_content = Some(serde_json::json!({
+            "ok": true,
+            "active": true,
+            "overlayEnabled": overlay_enabled
+        }));
+        result
+    }
+
+    #[tool(
+        name = "done",
+        description = DONE_DESCRIPTION,
+        annotations(
+            title = "Finish JUMP activity hold",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn done(&self, Parameters(_req): Parameters<DoneReq>) -> CallToolResult {
+        self.hold.done();
+        let mut result = CallToolResult::success(vec![ContentBlock::text(
+            "OK: JUMP done acknowledged; on-screen indicator released and control returned.",
+        )]);
+        result.structured_content = Some(serde_json::json!({ "ok": true, "active": false }));
+        result
+    }
+
+    #[tool(
         name = "help",
         description = HELP_DESCRIPTION,
         annotations(
@@ -570,6 +790,10 @@ impl ServerHandler for JumpServer {
         context: NotificationContext<RoleServer>,
     ) -> impl std::future::Future<Output = ()> + MaybeSendFuture + '_ {
         async move {
+            // Mark this server instance as session-bound so its explicit starting/done hold is
+            // released when the session/service ends (stateless HTTP instances keep using the
+            // process-wide stateless holder instead).
+            self.hold.mark_bound();
             // The overlay label shows the MCP client name (e.g. "OpenCode").
             apply_source_from_client_info(
                 context
@@ -1403,6 +1627,60 @@ fn truncate_str(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Barrier;
+    use std::thread;
+
+    struct FakeHoldState {
+        active: Mutex<HashSet<u64>>,
+        allow_begin: AtomicBool,
+    }
+
+    #[derive(Clone)]
+    struct FakeHoldOps(Arc<FakeHoldState>);
+
+    impl FakeHoldOps {
+        fn new() -> Self {
+            Self(Arc::new(FakeHoldState {
+                active: Mutex::new(HashSet::new()),
+                allow_begin: AtomicBool::new(true),
+            }))
+        }
+
+        fn set_allow_begin(&self, allow: bool) {
+            self.0.allow_begin.store(allow, Ordering::Release);
+        }
+
+        fn active(&self) -> Vec<u64> {
+            let active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids: Vec<u64> = active.iter().copied().collect();
+            ids.sort_unstable();
+            ids
+        }
+    }
+
+    impl HoldOps for FakeHoldOps {
+        fn begin(&self, holder: u64) -> bool {
+            if !self.0.allow_begin.load(Ordering::Acquire) {
+                return false;
+            }
+            self.0
+                .active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(holder);
+            true
+        }
+
+        fn end(&self, holder: u64) {
+            self.0
+                .active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&holder);
+        }
+    }
 
     fn req(code: &str, timeout_ms: Option<u64>) -> ExecuteReq {
         ExecuteReq {
@@ -1447,6 +1725,126 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::from_str::<HelpReq>(r#"{"profile":"autonomous"}"#).is_err());
+        assert!(serde_json::from_str::<StartingReq>(r#"{}"#).is_ok());
+        assert!(serde_json::from_str::<DoneReq>(r#"{}"#).is_ok());
+        assert!(serde_json::from_str::<StartingReq>(r#"{"profile":"autonomous"}"#).is_err());
+        assert!(serde_json::from_str::<DoneReq>(r#"{"force":true}"#).is_err());
+    }
+
+    #[test]
+    fn server_hold_uses_session_id_after_initialization_and_stateless_id_before() {
+        let hold = ServerHold::new();
+        assert_ne!(hold.id, 0);
+        assert_eq!(hold.target_id(), STATELESS_HOLD_ID);
+        hold.mark_bound();
+        assert_eq!(hold.target_id(), hold.id);
+    }
+
+    #[test]
+    fn server_hold_stateless_is_process_wide_and_done_releases() {
+        let ops = FakeHoldOps::new();
+        {
+            let request = ServerHold::with_ops(ops.clone());
+            assert!(request.start());
+            assert_eq!(ops.active(), vec![STATELESS_HOLD_ID]);
+        }
+        // Dropping an unbound per-request stateless service leaves the shared hold active.
+        assert_eq!(ops.active(), vec![STATELESS_HOLD_ID]);
+        let done = ServerHold::with_ops(ops.clone());
+        done.done();
+        assert!(ops.active().is_empty());
+        done.done();
+        assert!(ops.active().is_empty());
+        let untouched = ServerHold::with_ops(ops.clone());
+        untouched.done();
+        assert!(ops.active().is_empty());
+    }
+
+    #[test]
+    fn server_hold_bound_is_released_by_done_and_drop() {
+        let ops = FakeHoldOps::new();
+        let hold = ServerHold::with_ops(ops.clone());
+        hold.mark_bound();
+        assert_eq!(hold.target_id(), hold.id);
+        assert!(hold.start());
+        assert_eq!(ops.active(), vec![hold.id]);
+        hold.done();
+        assert!(ops.active().is_empty());
+        hold.done();
+        assert!(ops.active().is_empty());
+        assert!(hold.start());
+        assert_eq!(ops.active(), vec![hold.id]);
+        // Simulate emergency stop clearing the overlay registry behind the session wrapper.
+        ops.end(hold.id);
+        assert!(ops.active().is_empty());
+        hold.done();
+        assert!(ops.active().is_empty());
+        assert!(hold.start());
+        assert_eq!(ops.active(), vec![hold.id]);
+        drop(hold);
+        assert!(ops.active().is_empty());
+    }
+
+    #[test]
+    fn server_hold_transfers_preinit_hold_to_session_and_releases() {
+        let ops = FakeHoldOps::new();
+        let hold = ServerHold::with_ops(ops.clone());
+        assert!(hold.start());
+        assert_eq!(ops.active(), vec![STATELESS_HOLD_ID]);
+        hold.mark_bound();
+        assert_eq!(ops.active(), vec![hold.id]);
+        hold.mark_bound();
+        assert_eq!(ops.active(), vec![hold.id]);
+        drop(hold);
+        assert!(ops.active().is_empty());
+    }
+
+    #[test]
+    fn server_hold_failed_start_or_rebind_does_not_strand_holds() {
+        let ops = FakeHoldOps::new();
+        ops.set_allow_begin(false);
+        let hold = ServerHold::with_ops(ops.clone());
+        assert!(!hold.start());
+        assert!(ops.active().is_empty());
+
+        ops.set_allow_begin(true);
+        assert!(hold.start());
+        assert_eq!(ops.active(), vec![STATELESS_HOLD_ID]);
+        ops.set_allow_begin(false);
+        hold.mark_bound();
+        assert!(ops.active().is_empty());
+        drop(hold);
+        assert!(ops.active().is_empty());
+    }
+
+    #[test]
+    fn server_hold_concurrent_initialization_does_not_strand_stateless_hold() {
+        let ops = FakeHoldOps::new();
+        for _ in 0..200 {
+            let hold = Arc::new(ServerHold::with_ops(ops.clone()));
+            let barrier = Arc::new(Barrier::new(2));
+            let start_hold = hold.clone();
+            let start_barrier = barrier.clone();
+            let start = thread::spawn(move || {
+                start_barrier.wait();
+                start_hold.start()
+            });
+            let bind_hold = hold.clone();
+            let bind_barrier = barrier.clone();
+            let bind = thread::spawn(move || {
+                bind_barrier.wait();
+                bind_hold.mark_bound();
+            });
+            assert!(start.join().expect("start thread"));
+            bind.join().expect("bind thread");
+            assert_eq!(
+                ops.active(),
+                vec![hold.id],
+                "stateless hold survived concurrent initialization"
+            );
+            drop(hold);
+            assert!(ops.active().is_empty());
+        }
     }
 
     #[test]

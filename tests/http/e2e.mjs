@@ -14,6 +14,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..', '..');
 const jumpExe = path.join(root, 'target', 'debug', 'jump.exe');
 const ctrlScript = path.join(here, 'send-ctrl-c.ps1');
+// Safe local mode for shared/real desktops: keep the test overlay hidden and do not capture
+// the screen. MCP/HTTP transport, auth and lifecycle protocol tests still run unchanged.
+const noDesktop = process.env.JUMP_E2E_NO_DESKTOP === '1';
 const results = [];
 let currentGroup = 'general';
 function group(name) { currentGroup = name; }
@@ -65,6 +68,9 @@ async function waitPort(port, wantOpen, timeoutMs = 10000) {
   return false;
 }
 function spawnServer(args, envExtra = {}, opts = {}) {
+  if (noDesktop && !('JUMP_OVERLAY' in envExtra)) {
+    envExtra = { ...envExtra, JUMP_OVERLAY: '0' };
+  }
   const env = { ...process.env, ...envExtra };
   // Avoid accidental inheritance of unrelated JUMP_* from the caller.
   for (const k of Object.keys(env)) {
@@ -400,6 +406,7 @@ async function mainServerTests() {
       const msg = init.messages.find(m => m.id === 1);
       assert(msg && msg.result && msg.result.serverInfo && msg.result.serverInfo.name === 'jump', 'missing initialize result serverInfo jump');
       assert(typeof msg.result.instructions === 'string' && msg.result.instructions.includes('observe'), 'instructions missing active observe policy');
+      assert(msg.result.instructions.includes('`starting`') && msg.result.instructions.includes('`done`'), 'instructions missing starting/done lifecycle guidance');
       mainSession = init.sessionId;
       sessions.push(init.sessionId);
       const note = await initialized(port, token, mainSession);
@@ -407,15 +414,19 @@ async function mainServerTests() {
       return `SSE, session UUID issued, notification 202`;
     });
 
-    await check('tools/list exposes execute + help with annotations', async () => {
+    await check('tools/list exposes execute + help + starting + done with annotations', async () => {
       assert(mainSession, 'no session');
       const { result } = await listTools(port, token, mainSession, 2);
       const names = result.tools.map(t => t.name).sort();
-      assert(JSON.stringify(names) === JSON.stringify(['execute', 'help']), `tools ${names}`);
+      assert(JSON.stringify(names) === JSON.stringify(['done', 'execute', 'help', 'starting']), `tools ${names}`);
       const help = result.tools.find(t => t.name === 'help');
       const exec = result.tools.find(t => t.name === 'execute');
+      const starting = result.tools.find(t => t.name === 'starting');
+      const done = result.tools.find(t => t.name === 'done');
       assert(help.annotations && help.annotations.readOnlyHint === true, 'help readOnlyHint');
       assert(exec.annotations && exec.annotations.readOnlyHint === false && exec.annotations.destructiveHint === true, 'execute annotations');
+      assert(starting.annotations && starting.annotations.readOnlyHint === false && starting.annotations.destructiveHint === false && starting.annotations.idempotentHint === true, 'starting annotations');
+      assert(done.annotations && done.annotations.readOnlyHint === false && done.annotations.destructiveHint === false && done.annotations.idempotentHint === true, 'done annotations');
       return names.join(', ');
     });
 
@@ -425,6 +436,7 @@ async function mainServerTests() {
       assert(!result.isError, 'help isError');
       const text = resultText(result);
       assert(text.includes('jump.screenshot') && text.includes('Effective `JUMP_PROFILE`: `observe`') && text.includes('Effective `JUMP_ALLOWED_OPS`: (not set)') && text.includes('Configuration: valid'), `help text unexpected (${text.length} chars): ${redact(text.slice(-160))}`);
+      assert(text.includes('starting()') && text.includes('done()') && text.includes('JUMP_OVERLAY_SHOW_ACTIONS'), 'help missing lifecycle/overlay docs');
       return `${text.length} chars, observe policy`;
     });
 
@@ -442,6 +454,7 @@ async function mainServerTests() {
     });
 
     await check('observe screenshot capture via MCP if desktop viable (payload discarded, not saved)', async () => {
+      if (noDesktop) return 'SKIP desktop capture disabled by JUMP_E2E_NO_DESKTOP=1';
       assert(mainSession, 'no session');
       const { result } = await callTool(port, token, mainSession, 6, 'execute', { code: 'await jump.screenshot({ maxWidth: 320, quality: 40, attach: true }); return "captured";' }, {}, 45000);
       if (result.isError) {
@@ -468,6 +481,42 @@ async function mainServerTests() {
       const big = await callTool(port, token, mainSession, 9, 'execute', { code: 'x'.repeat(70000) });
       assert(big.result.isError && /exceed|too large|65536|64000/i.test(resultText(big.result)), 'oversized script not rejected');
       return 'timeoutMs 50, unknown field, >64KiB script -> isError';
+    });
+
+    await check('lifecycle tools reject unknown fields; done is safe/idempotent in observe', async () => {
+      assert(mainSession, 'no session');
+      const badStart = await callTool(port, token, mainSession, 14, 'starting', { profile: 'autonomous' });
+      assert(badStart.result.isError, 'starting unknown field not rejected');
+      const badDone = await callTool(port, token, mainSession, 15, 'done', { force: true });
+      assert(badDone.result.isError, 'done unknown field not rejected');
+      const done1 = await callTool(port, token, mainSession, 16, 'done', {});
+      assert(!done1.result.isError && resultText(done1.result).includes('done'), `done failed: ${redact(resultText(done1.result))}`);
+      const done2 = await callTool(port, token, mainSession, 17, 'done', {});
+      assert(!done2.result.isError, 'done is not idempotent');
+      return 'invalid args rejected; done idempotent without desktop work';
+    });
+
+    await check('starting holds without blocking execute and done releases (observe)', async () => {
+      assert(mainSession, 'no session');
+      const start = await callTool(port, token, mainSession, 18, 'starting', {});
+      if (start.result.isError) {
+        return `SKIP/start unavailable: ${redact(resultText(start.result))}`;
+      }
+      assert(resultText(start.result).includes('starting'), `starting text unexpected: ${redact(resultText(start.result))}`);
+      const startSc = start.result.structuredContent || {};
+      assert(startSc.ok === true && startSc.active === true, `starting structuredContent unexpected: ${redact(JSON.stringify(startSc))}`);
+      assert(startSc.overlayEnabled === !noDesktop, `starting overlayEnabled expected ${!noDesktop}, got ${startSc.overlayEnabled}`);
+      const startAgain = await callTool(port, token, mainSession, 19, 'starting', {});
+      assert(!startAgain.result.isError, 'starting is not idempotent');
+      const denied = await callTool(port, token, mainSession, 22, 'execute', { code: 'await jump.click(5, 5, {screen:true}); return "unexpected";' });
+      assert(denied.result.isError && /policy|not permitted|not allowed|denied|permission/i.test(resultText(denied.result)), `starting granted a denied action: ${redact(resultText(denied.result))}`);
+      const exec = await callTool(port, token, mainSession, 20, 'execute', { code: 'return 9;' });
+      assert(!exec.result.isError && resultText(exec.result).includes('9'), `execute while held failed: ${redact(resultText(exec.result))}`);
+      const done = await callTool(port, token, mainSession, 21, 'done', {});
+      assert(!done.result.isError && resultText(done.result).includes('done'), `done release failed: ${redact(resultText(done.result))}`);
+      const doneSc = done.result.structuredContent || {};
+      assert(doneSc.ok === true && doneSc.active === false, `done structuredContent unexpected: ${redact(JSON.stringify(doneSc))}`);
+      return `starting idempotent, held across execute 9, did not grant denied click; done released; overlayEnabled=${startSc.overlayEnabled}`;
     });
 
     await check('SSE GET standalone stream, Last-Event-ID reconnect, session persists after disconnect', async () => {
@@ -549,9 +598,47 @@ async function capacityTests() {
       const msgs = parseMcpMessages(r);
       const msg = msgs.find(m => m.id === 100);
       assert(msg && msg.result && Array.isArray(msg.result.tools), `no tools result: ${redact(r.body)}`);
-      assert(msg.result.tools.some(t => t.name === 'execute') && msg.result.tools.some(t => t.name === 'help'), 'tools missing');
+      assert(['done', 'execute', 'help', 'starting'].every(name => msg.result.tools.some(t => t.name === name)), 'tools missing');
       assert(!headerOf(r, 'mcp-session-id'), 'stateless response unexpectedly issued session id');
-      return '200 SSE result with execute/help, no mcp-session-id';
+      return '200 SSE result with execute/help/starting/done, no mcp-session-id';
+    });
+
+    await check('stateless starting/execute/done succeed without a session', async () => {
+      const call = async (id, name, args) => {
+        const headers = baseHeaders(port, token);
+        headers['MCP-Protocol-Version'] = '2026-07-28';
+        headers['Mcp-Method'] = 'tools/call';
+        headers['Mcp-Name'] = name;
+        const r = await request(port, 'POST', '/mcp', {
+          headers,
+          body: JSON.stringify({
+            jsonrpc: '2.0', id, method: 'tools/call',
+            params: {
+              name, arguments: args,
+              _meta: {
+                'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+                'io.modelcontextprotocol/clientCapabilities': {},
+              },
+            },
+          }),
+        });
+        assert(r.status === 200, `${name} HTTP ${r.status}: ${redact(r.body)}`);
+        assert(!headerOf(r, 'mcp-session-id'), `${name} unexpectedly issued session id`);
+        const msg = parseMcpMessages(r).find(m => m.id === id);
+        assert(msg && msg.result, `${name} missing result: ${redact(r.body)}`);
+        return msg.result;
+      };
+      const start = await call(110, 'starting', {});
+      assert(!start.isError, `stateless starting failed: ${redact(resultText(start))}`);
+      const startSc = start.structuredContent || {};
+      assert(startSc.ok === true && startSc.active === true, `stateless starting structuredContent ${redact(JSON.stringify(startSc))}`);
+      const exec = await call(111, 'execute', { code: 'return 11;' });
+      assert(!exec.isError && resultText(exec).includes('11'), `stateless execute failed: ${redact(resultText(exec))}`);
+      const done = await call(112, 'done', {});
+      assert(!done.isError && resultText(done).includes('done'), `stateless done failed: ${redact(resultText(done))}`);
+      const doneSc = done.structuredContent || {};
+      assert(doneSc.ok === true && doneSc.active === false, `stateless done structuredContent ${redact(JSON.stringify(doneSc))}`);
+      return 'stateless starting/execute/done 200 with process-wide hold; no session id';
     });
 
     await check('max-sessions=3 accepts 3 concurrent initialize and rejects 4th with 503 + Retry-After', async () => {
@@ -662,7 +749,7 @@ async function isolationAndSemaphoreTests() {
       assert(resultText(rb.result).includes('B') && !resultText(rb.result).includes('A'), 'session B result');
       const listA = await listTools(port, token, a.sessionId, 54);
       const listB = await listTools(port, token, b.sessionId, 55);
-      assert(listA.result.tools.length === 2 && listB.result.tools.length === 2, 'tool lists differ');
+      assert(listA.result.tools.length === 4 && listB.result.tools.length === 4, 'tool lists differ');
       return 'distinct UUIDs, independent initialized/execute results';
     });
 
@@ -753,8 +840,10 @@ async function profileTests() {
       assert(/Configuration: INVALID/.test(ht) && /fail closed/i.test(ht), `help not invalid: ${redact(ht.slice(-200))}`);
       const exec = await callTool(port, token, sid, 3, 'execute', { code: 'return 1;' });
       assert(exec.result.isError && /policy configuration error|fail closed/i.test(resultText(exec.result)), 'execute did not fail closed');
+      const start = await callTool(port, token, sid, 4, 'starting', {});
+      assert(start.result.isError && /policy configuration error|fail closed/i.test(resultText(start.result)), 'starting did not fail closed');
       await request(port, 'DELETE', '/mcp', { headers: { Host: `127.0.0.1:${port}`, Authorization: `Bearer ${token}`, 'Mcp-Session-Id': sid } });
-      return 'invalid profile: help INVALID, execute isError fail-closed';
+      return 'invalid profile: help INVALID, execute/starting isError fail-closed';
     });
   });
   await check('authenticated /ready returns 503 when JUMP_PROFILE is invalid', async () => {
@@ -802,7 +891,7 @@ async function expiryTests() {
       for (let i = 0; i < 3; i++) {
         await new Promise(r => setTimeout(r, 550));
         const r = await listTools(port, token, sid, 11 + i);
-        assert(r.result.tools.length === 2, 'tools missing');
+        assert(r.result.tools.length === 4, 'tools missing');
       }
       assert(init.sessionId === sid, 'session changed');
       await new Promise(r => setTimeout(r, 1400));
@@ -834,7 +923,7 @@ async function noTokenAndFailureTests() {
         const init = await initialize(port, null, { id: 1 });
         assert(init.res.status === 200 && init.sessionId, `init ${init.res.status}: ${redact(init.res.body)}`);
         const tools = await listTools(port, null, init.sessionId, 2);
-        assert(tools.result.tools.length === 2, 'tools missing');
+        assert(tools.result.tools.length === 4, 'tools missing');
         await request(port, 'DELETE', '/mcp', { headers: { Host: `127.0.0.1:${port}`, 'Mcp-Session-Id': init.sessionId } });
         return 'ready 401, initialize/list 200 without Authorization';
       });
@@ -1003,7 +1092,7 @@ async function stdioTests() {
       send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
       const list = await waitId(2);
       const names = list.result.tools.map(t => t.name).sort();
-      assert(JSON.stringify(names) === JSON.stringify(['execute', 'help']), `tools ${names}`);
+      assert(JSON.stringify(names) === JSON.stringify(['done', 'execute', 'help', 'starting']), `tools ${names}`);
       send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'help', arguments: {} } });
       const help = await waitId(3);
       const helpText = (help.result.content || []).map(c => c.text).join('\n');

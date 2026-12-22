@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Safely verifies the JUMP v0.0.1 release template in isolated temporary folders.
+    Safely verifies the JUMP v0.0.2 release template in isolated temporary folders.
 
 .DESCRIPTION
     Runs package.ps1 with a harmless Windows x64 dummy payload (PING.EXE renamed
@@ -248,24 +248,24 @@ try {
     $scriptArgs = '-BinaryPath "' + $dummyPayload + '" -OutputDirectory "' + $outputDir + '"'
     $pkg = Invoke-WindowsPowerShell -ScriptPath $packageScript -ScriptArguments $scriptArgs -WorkingDirectory $workDir
     Assert-True ($pkg.ExitCode -eq 0) ("package.ps1 failed with dummy payload:`n" + $pkg.Combined)
-    $zipPath = Join-Path $outputDir 'JUMP-v0.0.1-windows-x64.zip'
+    $zipPath = Join-Path $outputDir 'JUMP-v0.0.2-windows-x64.zip'
     $shaPath = "$zipPath.sha256"
     Assert-True (Test-Path -LiteralPath $zipPath -PathType Leaf) "Packaged ZIP was not created."
     Assert-True (Test-Path -LiteralPath $shaPath -PathType Leaf) "Packaged ZIP checksum sidecar was not created."
     $zipHash = Get-Sha256 $zipPath
     $sidecarText = ([System.IO.File]::ReadAllText($shaPath)).Trim()
-    Assert-Equals $sidecarText ("{0}  JUMP-v0.0.1-windows-x64.zip" -f $zipHash) "ZIP sidecar contents"
+    Assert-Equals $sidecarText ("{0}  JUMP-v0.0.2-windows-x64.zip" -f $zipHash) "ZIP sidecar contents"
 
     $entries = @(Get-ZipFileEntries -ZipPath $zipPath)
     $expectedEntries = @(
-        'JUMP-v0.0.1-windows-x64/README.md',
-        'JUMP-v0.0.1-windows-x64/VERSION',
-        'JUMP-v0.0.1-windows-x64/SHA256SUMS.txt',
-        'JUMP-v0.0.1-windows-x64/install.cmd',
-        'JUMP-v0.0.1-windows-x64/install.ps1',
-        'JUMP-v0.0.1-windows-x64/uninstall.cmd',
-        'JUMP-v0.0.1-windows-x64/uninstall.ps1',
-        'JUMP-v0.0.1-windows-x64/payload/jump.exe'
+        'JUMP-v0.0.2-windows-x64/README.md',
+        'JUMP-v0.0.2-windows-x64/VERSION',
+        'JUMP-v0.0.2-windows-x64/SHA256SUMS.txt',
+        'JUMP-v0.0.2-windows-x64/install.cmd',
+        'JUMP-v0.0.2-windows-x64/install.ps1',
+        'JUMP-v0.0.2-windows-x64/uninstall.cmd',
+        'JUMP-v0.0.2-windows-x64/uninstall.ps1',
+        'JUMP-v0.0.2-windows-x64/payload/jump.exe'
     )
     Assert-ArrayEquals -Actual $entries -Expected $expectedEntries -Label "ZIP entries"
     Pass "package.ps1 creates the versioned ZIP, sidecar, and expected file layout"
@@ -273,10 +273,10 @@ try {
     $extractDir = Join-Path $script:TempRoot 'Extracted Package With Spaces'
     [void][System.IO.Directory]::CreateDirectory($extractDir)
     [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
-    $packageRoot = Join-Path $extractDir 'JUMP-v0.0.1-windows-x64'
+    $packageRoot = Join-Path $extractDir 'JUMP-v0.0.2-windows-x64'
     $templateReadme = [System.IO.File]::ReadAllText((Join-Path $packageRoot 'README.md'))
-    Assert-Contains $templateReadme 'JUMP v0.0.1' "README version"
-    Assert-Contains $templateReadme 'JUMP\\0.0.1\\jump.exe' "README absolute path example"
+    Assert-Contains $templateReadme 'JUMP v0.0.2' "README version"
+    Assert-Contains $templateReadme 'JUMP\\0.0.2\\jump.exe' "README absolute path example"
     Assert-Contains $templateReadme '"mcp"' "README MCP argument"
     Assert-Contains $templateReadme '"JUMP_PROFILE": "autonomous"' "README autonomous example"
     Assert-Contains $templateReadme '.env' "README .env note"
@@ -304,7 +304,7 @@ try {
     Assert-True ($result.ExitCode -eq 0) ("Fresh install failed:`n" + $result.Combined)
     Assert-Contains $result.Combined 'installed successfully' "Fresh install output"
 
-    $targetDir = Join-Path $sharedBase '0.0.1'
+    $targetDir = Join-Path $sharedBase '0.0.2'
     $installedExe = Join-Path $targetDir 'jump.exe'
     $manifestPath = Join-Path $targetDir 'install-manifest.json'
     Assert-True (Test-Path -LiteralPath $installedExe -PathType Leaf) "Installed jump.exe is missing."
@@ -315,14 +315,14 @@ try {
     Assert-ArrayEquals -Actual $installedFiles -Expected @('README.md', 'VERSION', 'install-manifest.json', 'jump.exe', 'uninstall.ps1') -Label "Installed file set"
     $manifest = ([System.IO.File]::ReadAllText($manifestPath)) | ConvertFrom-Json
     Assert-Equals ([string]$manifest.product) 'JUMP' "Manifest product"
-    Assert-Equals ([string]$manifest.version) '0.0.1' "Manifest version"
+    Assert-Equals ([string]$manifest.version) '0.0.2' "Manifest version"
     Assert-Equals ([string]$manifest.architecture) 'x64' "Manifest architecture"
     Assert-True (@($manifest.files).Count -eq 4) "Manifest should list exactly four owned payload files."
-    Assert-ArrayEquals -Actual @(Get-ChildNames -Directory $sharedBase) -Expected @('0.0.0', '0.0.1', 'apps-cache.json', 'user-data') -Label "Shared base directory after install"
+    Assert-ArrayEquals -Actual @(Get-ChildNames -Directory $sharedBase) -Expected @('0.0.0', '0.0.2', 'apps-cache.json', 'user-data') -Label "Shared base directory after install"
     Assert-Equals ([System.IO.File]::ReadAllText($cachePath)) '{"version":2,"sentinel":"keep-this-cache"}' "apps-cache.json preserved"
     Assert-Equals ([System.IO.File]::ReadAllText((Join-Path $otherVersion 'keep.txt'))) 'other-version-sentinel' "Other version preserved"
     Assert-Equals ([System.IO.File]::ReadAllText($userSettings)) '{"sentinel":"keep-user-settings"}' "User data preserved"
-    Pass "install.cmd installs into isolated LocalAppData\JUMP\0.0.1 and preserves shared data"
+    Pass "install.cmd installs into isolated LocalAppData\JUMP\0.0.2 and preserves shared data"
 
     # 3) Refuse to overwrite the existing version installation
     $beforeHash = Get-Sha256 $installedExe
@@ -331,13 +331,13 @@ try {
     Assert-Contains $secondInstall.Combined 'already' "Existing-install refusal message"
     Assert-Equals (Get-Sha256 $installedExe) $beforeHash "Existing installation unchanged"
     Assert-Equals ([System.IO.File]::ReadAllText($cachePath)) '{"version":2,"sentinel":"keep-this-cache"}' "Cache unchanged after refused reinstall"
-    Assert-ArrayEquals -Actual @(Get-ChildNames -Directory $sharedBase) -Expected @('0.0.0', '0.0.1', 'apps-cache.json', 'user-data') -Label "No staging folder left after refused reinstall"
+    Assert-ArrayEquals -Actual @(Get-ChildNames -Directory $sharedBase) -Expected @('0.0.0', '0.0.2', 'apps-cache.json', 'user-data') -Label "No staging folder left after refused reinstall"
     Pass "Reinstall refuses to overwrite the existing version folder"
 
     # 4) Refuse to uninstall while the installed jump.exe is running; never kill it
     $runPsi = New-Object System.Diagnostics.ProcessStartInfo
     $runPsi.FileName = $installedExe
-    $runPsi.Arguments = '-n 60 127.0.0.1'
+    $runPsi.Arguments = '-n 60 127.0.0.2'
     $runPsi.WorkingDirectory = $workDir
     $runPsi.UseShellExecute = $false
     $runPsi.CreateNoWindow = $true
@@ -372,7 +372,7 @@ try {
     Assert-True (Test-Path -LiteralPath $customFile -PathType Leaf) "Unlisted user file must be preserved by uninstall."
     Assert-Equals ([System.IO.File]::ReadAllText($customFile)) 'do-not-delete-this-user-file' "Unlisted file contents"
     Assert-ArrayEquals -Actual @(Get-ChildNames -Directory $targetDir) -Expected @('custom-user-notes.txt') -Label "Remaining files in version folder"
-    Assert-ArrayEquals -Actual @(Get-ChildNames -Directory $sharedBase) -Expected @('0.0.0', '0.0.1', 'apps-cache.json', 'user-data') -Label "Shared base directory after uninstall"
+    Assert-ArrayEquals -Actual @(Get-ChildNames -Directory $sharedBase) -Expected @('0.0.0', '0.0.2', 'apps-cache.json', 'user-data') -Label "Shared base directory after uninstall"
     Assert-Equals ([System.IO.File]::ReadAllText($cachePath)) '{"version":2,"sentinel":"keep-this-cache"}' "apps-cache.json after uninstall"
     Assert-Equals ([System.IO.File]::ReadAllText((Join-Path $otherVersion 'keep.txt'))) 'other-version-sentinel' "Other version after uninstall"
     Assert-Equals ([System.IO.File]::ReadAllText($userSettings)) '{"sentinel":"keep-user-settings"}' "User settings after uninstall"
@@ -390,7 +390,7 @@ try {
 
     # 6) Refuse to touch an unrelated pre-existing version folder
     $isolatedExisting = Join-Path $script:TempRoot 'Existing Local App Data With Spaces'
-    $existingTarget = Join-Path $isolatedExisting 'JUMP\0.0.1'
+    $existingTarget = Join-Path $isolatedExisting 'JUMP\0.0.2'
     [void][System.IO.Directory]::CreateDirectory($existingTarget)
     $precious = Join-Path $existingTarget 'precious-user-file.txt'
     Write-Utf8 $precious 'pre-existing-data'
@@ -399,7 +399,7 @@ try {
     Assert-Contains $existingInstall.Combined 'already' "Existing-folder refusal message"
     Assert-Equals ([System.IO.File]::ReadAllText($precious)) 'pre-existing-data' "Pre-existing folder contents"
     Assert-ArrayEquals -Actual @(Get-ChildNames -Directory $existingTarget) -Expected @('precious-user-file.txt') -Label "Pre-existing folder files after refused install"
-    Assert-ArrayEquals -Actual @(Get-ChildNames -Directory (Join-Path $isolatedExisting 'JUMP')) -Expected @('0.0.1') -Label "No staging folder left after existing-folder refusal"
+    Assert-ArrayEquals -Actual @(Get-ChildNames -Directory (Join-Path $isolatedExisting 'JUMP')) -Expected @('0.0.2') -Label "No staging folder left after existing-folder refusal"
     Pass "Install refuses to overwrite an unrelated pre-existing version folder"
 
     # 7) Package rejects a non-PE payload; installer rejects a tampered payload
@@ -412,7 +412,7 @@ try {
     $badPackage = Invoke-WindowsPowerShell -ScriptPath $packageScript -ScriptArguments $badPackageArgs -WorkingDirectory $workDir
     Assert-True ($badPackage.ExitCode -ne 0) "package.ps1 should reject a non-PE payload."
     Assert-Contains $badPackage.Combined 'not usable' "Non-PE packaging rejection"
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $badOutput 'JUMP-v0.0.1-windows-x64.zip'))) "No ZIP should be produced for a non-PE payload."
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $badOutput 'JUMP-v0.0.2-windows-x64.zip'))) "No ZIP should be produced for a non-PE payload."
 
     $tamperRoot = Join-Path $script:TempRoot 'Tampered Extracted Package With Spaces'
     [void][System.IO.Directory]::CreateDirectory($tamperRoot)
@@ -422,7 +422,7 @@ try {
     $tamperInstall = Invoke-CmdScript -ScriptPath (Join-Path $tamperRoot 'install.cmd') -IsolatedLocalAppData $isolatedTamper -WorkingDirectory $workDir
     Assert-True ($tamperInstall.ExitCode -ne 0) "Installer should reject a payload whose checksum does not match."
     Assert-Contains $tamperInstall.Combined 'checksum mismatch' "Tampered-payload rejection"
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $isolatedTamper 'JUMP\0.0.1'))) "Tampered payload must not create an install target."
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $isolatedTamper 'JUMP\0.0.2'))) "Tampered payload must not create an install target."
     Pass "Packaging rejects non-PE input and installation rejects a tampered payload"
 
     # 8) Optional noninteractive smoke test with the real JUMP binary
@@ -436,20 +436,20 @@ try {
 
         $realExtract = Join-Path $script:TempRoot 'Real Extracted Package With Spaces'
         [void][System.IO.Directory]::CreateDirectory($realExtract)
-        [System.IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $realOutput 'JUMP-v0.0.1-windows-x64.zip'), $realExtract)
-        $realPackageRoot = Join-Path $realExtract 'JUMP-v0.0.1-windows-x64'
+        [System.IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $realOutput 'JUMP-v0.0.2-windows-x64.zip'), $realExtract)
+        $realPackageRoot = Join-Path $realExtract 'JUMP-v0.0.2-windows-x64'
         $realLocal = Join-Path $script:TempRoot 'Real Local App Data With Spaces'
         $realInstall = Invoke-CmdScript -ScriptPath (Join-Path $realPackageRoot 'install.cmd') -IsolatedLocalAppData $realLocal -WorkingDirectory $workDir
         Assert-True ($realInstall.ExitCode -eq 0) ("Real-binary install failed:`n" + $realInstall.Combined)
 
-        $realTarget = Join-Path $realLocal 'JUMP\0.0.1'
+        $realTarget = Join-Path $realLocal 'JUMP\0.0.2'
         $realInstalledExe = Join-Path $realTarget 'jump.exe'
         Assert-True (Test-Path -LiteralPath $realInstalledExe -PathType Leaf) "Real installed jump.exe is missing."
         Assert-Equals (Get-Sha256 $realInstalledExe) $realHash "Real installed binary checksum"
 
         $realVersion = Invoke-ChildProcess -FileName $realInstalledExe -Arguments '--version' -WorkingDirectory $workDir -TimeoutMs 15000
         Assert-True ($realVersion.ExitCode -eq 0) ("Installed jump.exe --version failed:`n" + $realVersion.Combined)
-        Assert-Contains $realVersion.Combined 'jump' "--version output"
+        Assert-Contains $realVersion.Combined 'jump 0.0.2' "--version output"
         $realHelp = Invoke-ChildProcess -FileName $realInstalledExe -Arguments '--help' -WorkingDirectory $workDir -TimeoutMs 15000
         Assert-True ($realHelp.ExitCode -eq 0) ("Installed jump.exe --help failed:`n" + $realHelp.Combined)
         Assert-Contains $realHelp.Combined 'Usage:' "--help output"

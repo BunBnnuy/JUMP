@@ -1,4 +1,4 @@
-# JUMP v0.0.1 — Windows x64 portable package
+# JUMP v0.0.2 — Windows x64 portable package
 
 JUMP (Just Use My PC) is a local Model Context Protocol (MCP) server that lets a
 trusted AI client inspect and, when explicitly authorized, control the Windows
@@ -17,7 +17,7 @@ contains a prebuilt `jump.exe` and script-based install/uninstall helpers.
 ## What is in this ZIP
 
 ```text
-JUMP-v0.0.1-windows-x64\
+JUMP-v0.0.2-windows-x64\
   README.md
   VERSION
   SHA256SUMS.txt
@@ -35,23 +35,23 @@ checks `payload\jump.exe` against that list before changing anything.
 ## Install (per-user, no administrator prompt)
 
 1. Extract the **entire ZIP** to a normal folder, for example:
-   `C:\Users\YOUR-USERNAME\Downloads\JUMP-v0.0.1-windows-x64`.
+   `C:\Users\YOUR-USERNAME\Downloads\JUMP-v0.0.2-windows-x64`.
    Do not run the installer directly from inside the ZIP preview.
    Paths containing spaces are supported.
 2. Double-click **`install.cmd`** in the extracted folder. Alternatively, from
    PowerShell in that folder, run `.\install.cmd` (or `.\install.ps1` if your
    execution policy already allows local scripts).
 3. The installer creates:
-   `%LOCALAPPDATA%\JUMP\0.0.1\jump.exe`
-   For example: `C:\Users\YOUR-USERNAME\AppData\Local\JUMP\0.0.1\jump.exe`.
+   `%LOCALAPPDATA%\JUMP\0.0.2\jump.exe`
+   For example: `C:\Users\YOUR-USERNAME\AppData\Local\JUMP\0.0.2\jump.exe`.
    It does not request elevation and does not write to Program Files or the
    registry.
 4. The installer prints the installed path and ready-to-adapt MCP JSON using
    your actual path. Copy that path into your client configuration, then
    restart the client completely.
 
-The version-specific folder keeps JUMP 0.0.1 separate from other versions. If
-`%LOCALAPPDATA%\JUMP\0.0.1` (or any file at the install base) already exists, the
+The version-specific folder keeps JUMP 0.0.2 separate from other versions. If
+`%LOCALAPPDATA%\JUMP\0.0.2` (or any file at the install base) already exists, the
 installer stops without overwriting it. Close clients and run `uninstall.cmd`
 from the extracted package (or the installed `uninstall.ps1`) before
 reinstalling. Existing `%LOCALAPPDATA%\JUMP\apps-cache.json`, other version
@@ -78,7 +78,7 @@ using the common `mcpServers` JSON layout (for example, Claude Desktop):
 {
   "mcpServers": {
     "jump": {
-      "command": "C:\\Users\\YOUR-USERNAME\\AppData\\Local\\JUMP\\0.0.1\\jump.exe",
+      "command": "C:\\Users\\YOUR-USERNAME\\AppData\\Local\\JUMP\\0.0.2\\jump.exe",
       "args": ["mcp"]
     }
   }
@@ -95,7 +95,7 @@ control for this server:
 {
   "mcpServers": {
     "jump": {
-      "command": "C:\\Users\\YOUR-USERNAME\\AppData\\Local\\JUMP\\0.0.1\\jump.exe",
+      "command": "C:\\Users\\YOUR-USERNAME\\AppData\\Local\\JUMP\\0.0.2\\jump.exe",
       "args": ["mcp"],
       "env": {
         "JUMP_PROFILE": "autonomous"
@@ -140,9 +140,9 @@ Close every MCP client or other process that uses this version first.
 
 - **From the extracted package:** double-click `uninstall.cmd`. Keep the
   extracted package until you no longer need to uninstall. It always targets
-  `%LOCALAPPDATA%\JUMP\0.0.1`, regardless of where the package is extracted.
+  `%LOCALAPPDATA%\JUMP\0.0.2`, regardless of where the package is extracted.
 - **From the installed folder:** run the installed PowerShell uninstaller:
-  `powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\JUMP\0.0.1\uninstall.ps1"`
+  `powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\JUMP\0.0.2\uninstall.ps1"`
   (or `.\uninstall.ps1` from that folder if your execution policy allows local
   scripts). The installed folder keeps `uninstall.ps1` rather than
   `uninstall.cmd` because Windows `cmd.exe` reports an error when a batch file
@@ -180,7 +180,7 @@ organization blocks scripts or unsigned executables, follow that policy.
 ## Notes and troubleshooting
 
 - **"Already installed" / destination exists:** nothing was overwritten. Close
-  clients using JUMP 0.0.1, uninstall it with `uninstall.cmd` from the extracted
+  clients using JUMP 0.0.2, uninstall it with `uninstall.cmd` from the extracted
   package (or the installed `uninstall.ps1`), and run `install.cmd` again.
 - **"Access denied" or file in use:** a running client or scanner still holds
   `jump.exe`. Close clients and retry. The installer does not kill processes.
@@ -189,8 +189,11 @@ organization blocks scripts or unsigned executables, follow that policy.
 - **Paths with spaces:** supported throughout. Quote paths when running scripts
   manually in PowerShell.
 - **First real desktop call:** JUMP starts its decorative overlay and native
-  safety controls lazily when a permitted desktop action runs. Pure JavaScript
-  and denied actions do not start them.
+  safety controls lazily when a permitted desktop action runs or when a client calls
+  the optional `starting` lifecycle tool (released by `done` or emergency stop).
+  Pure JavaScript and denied actions do not start them. The recent-actions log is
+  hidden by default; set `JUMP_OVERLAY_SHOW_ACTIONS=1` in the trusted launcher
+  environment to show it.
 - **Direct `.ps1` launch is blocked:** double-click `install.cmd`/`uninstall.cmd`
   instead, or run the `.cmd` from a terminal. Do not permanently weaken your
   execution policy for this package.

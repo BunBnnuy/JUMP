@@ -7,7 +7,7 @@
     Builds no desktop UI, sends no input, and captures no screen. It verifies:
       - executable SHA256 and `--help`
       - real stdio MCP initialize + notifications/initialized
-      - tools/list (execute + help with expected annotations)
+      - tools/list (execute + help + starting + done with expected annotations)
       - help tool output and active policy reporting
       - invalid tool arguments / oversized scripts / out-of-range timeouts
       - missing and restricted grants fail closed with no images or logs
@@ -139,6 +139,7 @@ function Clear-JumpEnvironment {
         "JUMP_OVERLAY",
         "JUMP_OVERLAY_GRACE_MS",
         "JUMP_OVERLAY_SHOW_IN_CAPTURE",
+        "JUMP_OVERLAY_SHOW_ACTIONS",
         "JUMP_FLOWS_DIR",
         "JUMP_FLOW_APPROVED_DIGEST",
         "JUMP_FLOW_APPROVED_DIGESTS",
@@ -432,23 +433,35 @@ function Assert-ToolsList {
     $result = Get-Prop -Object $resp -Name "result"
     Assert-True ($null -ne $result) ("tools/list failed: {0}" -f ($resp | ConvertTo-Json -Compress -Depth 12))
     $tools = @(Get-Prop -Object $result -Name "tools")
-    Assert-True ($tools.Count -eq 2) ("tools/list: expected exactly 2 tools, got {0}" -f $tools.Count)
+    Assert-True ($tools.Count -eq 4) ("tools/list: expected exactly 4 tools, got {0}" -f $tools.Count)
     $byName = @{}
     foreach ($tool in $tools) {
         $byName[[string](Get-Prop -Object $tool -Name "name")] = $tool
     }
     Assert-True ($byName.ContainsKey("execute")) "tools/list: missing execute"
     Assert-True ($byName.ContainsKey("help")) "tools/list: missing help"
+    Assert-True ($byName.ContainsKey("starting")) "tools/list: missing starting"
+    Assert-True ($byName.ContainsKey("done")) "tools/list: missing done"
     $execute = $byName["execute"]
     $help = $byName["help"]
+    $starting = $byName["starting"]
+    $done = $byName["done"]
     $execAnnotations = Get-Prop -Object $execute -Name "annotations"
     Assert-True ((Get-Prop -Object $execAnnotations -Name "readOnlyHint") -eq $false) "execute annotation readOnlyHint should be false"
     Assert-True ((Get-Prop -Object $execAnnotations -Name "destructiveHint") -eq $true) "execute annotation destructiveHint should be true"
     $helpAnnotations = Get-Prop -Object $help -Name "annotations"
     Assert-True ((Get-Prop -Object $helpAnnotations -Name "readOnlyHint") -eq $true) "help annotation readOnlyHint should be true"
     Assert-True ((Get-Prop -Object $helpAnnotations -Name "destructiveHint") -eq $false) "help annotation destructiveHint should be false"
+    $startingAnnotations = Get-Prop -Object $starting -Name "annotations"
+    Assert-True ((Get-Prop -Object $startingAnnotations -Name "readOnlyHint") -eq $false) "starting annotation readOnlyHint should be false"
+    Assert-True ((Get-Prop -Object $startingAnnotations -Name "destructiveHint") -eq $false) "starting annotation destructiveHint should be false"
+    Assert-True ((Get-Prop -Object $startingAnnotations -Name "idempotentHint") -eq $true) "starting annotation idempotentHint should be true"
+    $doneAnnotations = Get-Prop -Object $done -Name "annotations"
+    Assert-True ((Get-Prop -Object $doneAnnotations -Name "readOnlyHint") -eq $false) "done annotation readOnlyHint should be false"
+    Assert-True ((Get-Prop -Object $doneAnnotations -Name "destructiveHint") -eq $false) "done annotation destructiveHint should be false"
+    Assert-True ((Get-Prop -Object $doneAnnotations -Name "idempotentHint") -eq $true) "done annotation idempotentHint should be true"
     Assert-True ($null -ne (Get-Prop -Object (Get-Prop -Object $execute -Name "inputSchema") -Name "properties")) "execute inputSchema properties missing"
-    Pass "tools/list returns execute + help with expected annotations"
+    Pass "tools/list returns execute + help + starting + done with expected annotations"
 }
 
 function Get-HelpText {
@@ -580,6 +593,8 @@ try {
     Assert-TextContains -Text $helpText -Needle "Effective ``JUMP_PROFILE``: ``observe``" -Label "help text"
     Assert-TextContains -Text $helpText -Needle "Effective ``JUMP_ALLOWED_OPS``: (not set)" -Label "help text"
     Assert-TextContains -Text $helpText -Needle "Configuration: valid" -Label "help text"
+    Assert-TextContains -Text $helpText -Needle "Explicit start/finish lifecycle" -Label "help lifecycle docs"
+    Assert-TextContains -Text $helpText -Needle "JUMP_OVERLAY_SHOW_ACTIONS" -Label "help overlay actions opt-in"
     Pass "help returns API reference and active observe policy"
 
     # Invalid input must fail without invoking a script or returning images.
@@ -612,6 +627,20 @@ try {
     $pure = Invoke-ToolCall -Session $s1 -Name "execute" -Arguments @{ code = "return 2 + 2;"; timeoutMs = 5000 }
     Assert-PureSuccess -Response $pure -Expected "4" -Label "execute pure JS"
     Pass "execute pure JavaScript succeeds with no images or console logs"
+
+    # Lifecycle argument validation and desktop-free `done` are safe before any starting call.
+    $badStart = Invoke-ToolCall -Session $s1 -Name "starting" -Arguments @{ profile = "autonomous" }
+    Assert-ToolError -Response $badStart -Label "starting unknown field"
+    $badDone = Invoke-ToolCall -Session $s1 -Name "done" -Arguments @{ force = $true }
+    Assert-ToolError -Response $badDone -Label "done unknown field"
+    $doneIdle = Invoke-ToolCall -Session $s1 -Name "done" -Arguments @{}
+    $doneIdleResult = Get-Prop -Object $doneIdle -Name "result"
+    Assert-True ($null -ne $doneIdleResult -and (Get-Prop -Object $doneIdleResult -Name "isError") -ne $true) "done without starting failed"
+    Assert-TextContains -Text (Get-ToolText -Response $doneIdle) -Needle "done" -Label "done without starting"
+    $doneIdleStructured = Get-Prop -Object $doneIdleResult -Name "structuredContent"
+    Assert-True ((Get-Prop -Object $doneIdleStructured -Name "ok") -eq $true) "done structuredContent.ok"
+    Assert-True ((Get-Prop -Object $doneIdleStructured -Name "active") -eq $false) "done structuredContent.active"
+    Pass "starting/done reject unknown fields; done is safe/idempotent without starting"
 
     # Missing grant (default observe): interaction and capture are denied before desktop init.
     $deniedObserve = Invoke-ToolCall -Session $s1 -Name "execute" -Arguments @{
@@ -683,7 +712,10 @@ try {
     Assert-ToolError -Response $closed -Label "invalid config execute"
     $closedText = Get-ToolText -Response $closed
     Assert-TextContains -Text $closedText -Needle "JUMP policy configuration error" -Label "invalid config execute text"
-    Pass "invalid policy configuration fails closed with no desktop effects"
+    $invalidStart = Invoke-ToolCall -Session $s4 -Name "starting" -Arguments @{}
+    Assert-ToolError -Response $invalidStart -Label "invalid config starting"
+    Assert-TextContains -Text (Get-ToolText -Response $invalidStart) -Needle "JUMP policy configuration error" -Label "invalid config starting text"
+    Pass "invalid policy configuration fails closed for execute and starting with no desktop effects"
 
     Close-AndCheckSession -Session $s4 -Label "invalid policy session" -ExpectedStderr "MCP policy configuration error"
     Pass "invalid policy session exited cleanly and logged only expected diagnostics"

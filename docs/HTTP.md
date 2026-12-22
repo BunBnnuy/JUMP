@@ -109,7 +109,9 @@ HTTP settings in `.env`.
   `WWW-Authenticate: Bearer`. Newer stateless MCP requests (protocol `2026-07-28` with
   per-request metadata and no `Mcp-Session-Id`) are supported without issuing a session;
   they are not subject to session quota/expiry, but remain subject to auth, Host/Origin,
-  the 1 MiB body limit, and the shared `execute` semaphore.
+  the 1 MiB body limit, and the shared `execute` semaphore. `starting`/`done` lifecycle holds are
+  scoped to the sessionful server instance and released on session close/expiry/shutdown; stateless
+  HTTP requests share one process-wide hold released by `done`, emergency stop, or process exit.
 - `http://127.0.0.1:8765/health` - unauthenticated static liveness probe:
   `200 {"status":"ok"}` with `Cache-Control: no-store` and
   `X-Content-Type-Options: nosniff`. It does not initialize or inspect the desktop, policy,
@@ -522,6 +524,9 @@ encrypted, so use the VPN/tunnel for confidentiality as well as access control.
   VPN binding plus manual firewall rules, public-network/TLS deployment, rate limiting or custom
   slow-header/body timeouts, SSE event replay after loss, token hot rotation (reinstall rotates),
   same-user process/admin protection, and comprehensive interactive desktop/overlay/UI coverage.
+  The validation runs above predate the optional `starting`/`done` MCP lifecycle tools; current
+  `tools/list` exposes `execute`, `help`, `starting`, and `done` (the latter two only hold/release
+  the on-screen indicator and do not use the `execute` semaphore or require policy grants).
   The SSH tunnel is runtime-only and not auto-started; see
   [SSH tunnel reconnection and limits](#ssh-tunnel-reconnection-and-limits). Capture results are
   returned to the MCP client/provider and may be retained there.

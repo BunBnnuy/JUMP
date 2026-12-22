@@ -1520,6 +1520,16 @@ pub fn cancelled() -> bool {
     }
 }
 
+/// Initializes the shared control runtime if needed and reports whether automation is currently
+/// suspended (emergency latch set or active owner cancelled by emergency). Unlike [`cancelled`],
+/// this also observes an emergency latched by another JUMP process before this process acquired a
+/// batch; returns `Err` when the shared control state cannot be initialized (callers should fail
+/// closed).
+pub fn suspended() -> Result<bool, String> {
+    let rt = runtime()?;
+    Ok(rt.is_cancelled())
+}
+
 /// Human-readable shared control status. Compatible with the overlay's conservative classifier:
 /// only the active state contains the words `paused` / `emergency`, and running/idle contains
 /// `running` / `idle`.

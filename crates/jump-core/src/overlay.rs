@@ -2,12 +2,15 @@
 //!
 //! - Blue border around all monitors.
 //! - Label "<Source app> is controlling your PC (reported by client, not verified)".
-//! - Compact panel with the last 3 actions (on the primary monitor), with input values redacted.
+//! - Optional compact panel with the last 3 actions (hidden by default; set
+//!   `JUMP_OVERLAY_SHOW_ACTIONS=1`/`true`/`yes`/`on` to show it), with input values redacted.
 //! - Sky-blue cursor + ripples when sending clicks.
 //! - Pause / Continue / Emergency stop / Reactivate manually buttons drawn in that same panel,
-//!   visible only while a batch is active or while a pause/emergency latch needs user action.
-//!   When paused or in emergency stop the overlay stays visible (even if `JUMP_OVERLAY=0` or the
-//!   activity grace period expired) so the user can always resume or reactivate manually.
+//!   visible only while a batch is active, an explicit `starting` hold is active, or a
+//!   pause/emergency latch needs user action. When paused or in emergency stop the overlay stays
+//!   visible (even if `JUMP_OVERLAY=0` or the activity grace period expired) so the user can
+//!   always resume or reactivate manually. Explicit holds are cleared by emergency stop and
+//!   released immediately by `done`.
 //!
 //! Implementation: the layer is a layered window (`WS_EX_LAYERED | WS_EX_NOACTIVATE |
 //! WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) covering the virtual desktop, drawn in software with
@@ -16,10 +19,10 @@
 //! `WM_NCHITTEST` passes mouse input through everywhere except the visible control buttons, which
 //! are handled without activating the overlay window.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -67,6 +70,8 @@ enum Cmd {
     Enable,
     Begin,
     End,
+    /// Explicit `starting`/`done` hold (keeps the overlay/controls visible between calls).
+    SetHold(bool),
     Action(String),
     Cursor {
         x: i32,
@@ -86,9 +91,12 @@ struct OverlayGlobal {
     source: Mutex<String>,
     tx: Mutex<Option<Sender<Cmd>>>,
     runtime_started: AtomicBool,
+    /// Active explicit `starting` holds, keyed by holder id (per MCP connection/agent run).
+    holds: Mutex<HashSet<u64>>,
 }
 
 static OVERLAY: OnceLock<OverlayGlobal> = OnceLock::new();
+static NEXT_HOLDER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// HWND of the overlay window (as isize, 0 when not created) so synthetic clicks can force
 /// click-through immediately before injecting input.
@@ -129,6 +137,7 @@ fn global() -> &'static OverlayGlobal {
         source: Mutex::new("JUMP".to_string()),
         tx: Mutex::new(None),
         runtime_started: AtomicBool::new(false),
+        holds: Mutex::new(HashSet::new()),
     })
 }
 
@@ -173,6 +182,13 @@ pub fn friendly_source_name(raw: &str) -> String {
     }
 }
 
+fn parse_true_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
 fn env_disables_overlay() -> bool {
     matches!(
         std::env::var("JUMP_OVERLAY")
@@ -181,6 +197,12 @@ fn env_disables_overlay() -> bool {
             .as_deref(),
         Some("0" | "false" | "off" | "no")
     )
+}
+
+/// The recent-actions log is hidden by default; opt in explicitly with
+/// `JUMP_OVERLAY_SHOW_ACTIONS=1`/`true`/`yes`/`on`.
+fn env_shows_actions() -> bool {
+    parse_true_flag(std::env::var("JUMP_OVERLAY_SHOW_ACTIONS").ok().as_deref())
 }
 
 /// Enables the activity overlay indicating the source application (e.g. "OpenCode"), including
@@ -307,6 +329,63 @@ pub fn end_activity() {
     let _ = send(Cmd::End);
 }
 
+/// Allocates a unique holder id for an explicit `starting`/`done` hold.
+pub fn new_holder_id() -> u64 {
+    NEXT_HOLDER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Returns whether any explicit `starting` hold is currently registered.
+pub fn holds_active() -> bool {
+    !lock(&global().holds).is_empty()
+}
+
+/// Registers an explicit hold (from the `starting` lifecycle command). The overlay stays
+/// visible and keeps its safety controls available between execute calls until the matching
+/// [`end_hold`] (`done`) or until emergency stop clears all holds. Returns `false` without
+/// latching when automation is suspended by emergency stop / a cancelled owner or when the
+/// shared control state cannot be checked (fail closed).
+pub fn begin_hold(holder: u64) -> bool {
+    match crate::control::suspended() {
+        Ok(false) => {}
+        Ok(true) | Err(_) => {
+            clear_explicit_holds();
+            return false;
+        }
+    }
+    ensure_started();
+    // Keep the registry lock while queueing SetHold so concurrent begin/end/done calls
+    // cannot deliver commands out of order (which could hide an active hold).
+    let mut holds = lock(&global().holds);
+    holds.insert(holder);
+    let _ = send_existing(Cmd::SetHold(true));
+    true
+}
+
+/// Releases one explicit hold. When the last hold is released while no execute batch is active,
+/// the overlay hides immediately; active batches still keep it visible until they finish.
+pub fn end_hold(holder: u64) {
+    let mut holds = lock(&global().holds);
+    if holds.remove(&holder) {
+        let _ = send_existing(Cmd::SetHold(!holds.is_empty()));
+    }
+}
+
+fn clear_explicit_holds() {
+    let mut holds = lock(&global().holds);
+    let had = !holds.is_empty();
+    if had {
+        holds.clear();
+        let _ = send_existing(Cmd::SetHold(false));
+    }
+}
+
+fn clear_explicit_holds_silently() -> bool {
+    let mut holds = lock(&global().holds);
+    let had = !holds.is_empty();
+    holds.clear();
+    had
+}
+
 /// Records an action for the on-screen log (the last 3 are shown).
 /// Action text is sanitized and redacted here too, so sensitive input values are never logged.
 pub fn record_action(text: impl Into<String>) {
@@ -401,6 +480,10 @@ struct OverlayState {
     source: String,
     actions: VecDeque<LogEntry>,
     busy: u32,
+    /// True while an explicit `starting` hold is active (keeps overlay/controls visible between calls).
+    hold: bool,
+    /// Whether the recent-actions log is shown (opt-in via `JUMP_OVERLAY_SHOW_ACTIONS`).
+    show_actions: bool,
     lease_until: Instant,
     grace: Duration,
     shown: bool,
@@ -434,6 +517,8 @@ impl OverlayState {
             source,
             actions: VecDeque::with_capacity(MAX_LOG_ENTRIES),
             busy: 0,
+            hold: false,
+            show_actions: env_shows_actions(),
             lease_until: Instant::now(),
             grace: Duration::from_millis(grace_ms),
             shown: false,
@@ -470,6 +555,17 @@ impl OverlayState {
         let raw = crate::control::status();
         let cancelled = crate::control::cancelled();
         let class = classify_status(&raw, cancelled);
+        if class == ControlStatusClass::Emergency {
+            // Emergency stop overrides any explicit starting hold and releases all holders so the
+            // overlay does not keep claiming control after manual reactivation. Clear the grace
+            // lease too so the overlay hides promptly once the emergency is rearmed.
+            let global_had_holds = clear_explicit_holds_silently();
+            if self.hold || global_had_holds {
+                self.hold = false;
+                self.lease_until = Instant::now();
+                self.dirty = true;
+            }
+        }
         if class != self.control_class {
             self.control_class = class;
             self.dirty = true;
@@ -477,11 +573,14 @@ impl OverlayState {
     }
 
     fn show_controls(&self) -> bool {
-        self.busy > 0
-            || matches!(
+        shows_controls(
+            self.busy,
+            self.hold,
+            matches!(
                 self.control_class,
                 ControlStatusClass::Paused | ControlStatusClass::Emergency
-            )
+            ),
+        )
     }
 
     fn touch(&mut self, now: Instant) {
@@ -507,18 +606,33 @@ impl OverlayState {
                 self.lease_until = now + self.grace;
                 self.dirty = true;
             }
-            Cmd::Action(text) => {
-                let clean = redact_action_text(&text);
-                if !clean.is_empty() {
-                    self.actions.push_back(LogEntry {
-                        text: clean,
-                        time: local_hms(),
-                    });
-                    while self.actions.len() > MAX_LOG_ENTRIES {
-                        self.actions.pop_front();
-                    }
+            Cmd::SetHold(active) => {
+                if self.hold != active {
+                    self.hold = active;
+                    self.dirty = true;
                 }
-                self.touch(now);
+                if active {
+                    self.touch(now);
+                } else if self.busy == 0 {
+                    // `done` returns control promptly; an active execute batch still ends normally.
+                    self.lease_until = now;
+                    self.dirty = true;
+                }
+            }
+            Cmd::Action(text) => {
+                if self.show_actions {
+                    let clean = redact_action_text(&text);
+                    if !clean.is_empty() {
+                        self.actions.push_back(LogEntry {
+                            text: clean,
+                            time: local_hms(),
+                        });
+                        while self.actions.len() > MAX_LOG_ENTRIES {
+                            self.actions.pop_front();
+                        }
+                    }
+                    self.touch(now);
+                }
             }
             Cmd::Cursor { x, y, pulse } => {
                 let rx = (x - self.win.origin.0) as f32;
@@ -616,15 +730,16 @@ impl OverlayState {
     }
 
     fn visible(&self, now: Instant) -> bool {
-        // A paused / emergency-stopped state always shows the overlay (even with JUMP_OVERLAY=0
-        // or after the activity grace period) so Continue / Reactivate manually stay reachable.
-        if matches!(
-            self.control_class,
-            ControlStatusClass::Paused | ControlStatusClass::Emergency
-        ) {
-            return true;
-        }
-        !self.disabled && (self.busy > 0 || now < self.lease_until)
+        is_overlay_visible(
+            self.disabled,
+            self.busy,
+            self.hold,
+            matches!(
+                self.control_class,
+                ControlStatusClass::Paused | ControlStatusClass::Emergency
+            ),
+            now < self.lease_until,
+        )
     }
 
     fn animating(&self, now: Instant) -> bool {
@@ -694,6 +809,7 @@ impl OverlayState {
             &self.ripples,
             now,
             show_controls,
+            self.show_actions,
             self.control_class,
         );
         update_hit_state(self.win.origin, show_controls, &buttons);
@@ -1303,6 +1419,28 @@ fn classify_status(status: &str, cancelled: bool) -> ControlStatusClass {
     ControlStatusClass::Unknown
 }
 
+/// Visibility rule: paused/emergency always forces the overlay for the safety controls;
+/// otherwise an enabled overlay is visible while a batch is active, an explicit `starting` hold
+/// is latched, or the post-batch grace period has not expired.
+fn is_overlay_visible(
+    disabled: bool,
+    busy: u32,
+    hold: bool,
+    paused_or_emergency: bool,
+    within_grace: bool,
+) -> bool {
+    if paused_or_emergency {
+        return true;
+    }
+    !disabled && (busy > 0 || hold || within_grace)
+}
+
+/// Controls stay reachable while a batch is active, an explicit hold is latched between calls,
+/// or a pause/emergency latch needs user action.
+fn shows_controls(busy: u32, hold: bool, paused_or_emergency: bool) -> bool {
+    busy > 0 || hold || paused_or_emergency
+}
+
 /// Short on-screen guidance shown with the control buttons when the user must act.
 fn control_guidance(class: ControlStatusClass) -> Option<&'static str> {
     match class {
@@ -1753,33 +1891,48 @@ fn panel_geometry(
     actions_len: usize,
     s: f32,
     show_controls: bool,
+    show_actions: bool,
     class: ControlStatusClass,
 ) -> PanelGeometry {
     let pad = 14.0 * s;
+    let bottom_pad = pad - 5.0 * s;
     let title_h = 15.0 * s;
     let row_h = 21.5 * s;
     let rows = actions_len.max(1) as f32;
-    let base_h = pad + title_h + 4.0 * s + rows * row_h + pad - 5.0 * s;
     let metrics = control_metrics(font, s);
     let guidance = if show_controls {
         control_guidance(class)
     } else {
         None
     };
+    let actions_h = if show_actions {
+        title_h + 4.0 * s + rows * row_h
+    } else {
+        0.0
+    };
     let controls_h = if show_controls {
-        8.0 * s + if guidance.is_some() { 18.0 * s } else { 0.0 } + metrics.button_h
+        (if guidance.is_some() { 18.0 * s } else { 0.0 }) + metrics.button_h
+    } else {
+        0.0
+    };
+    let gap = if show_actions && show_controls { 8.0 * s } else { 0.0 };
+    let inner_h = actions_h + gap + controls_h;
+    let panel_h = if inner_h > 0.0 {
+        pad + inner_h + bottom_pad
     } else {
         0.0
     };
     let panel_w = if show_controls {
         (460.0 * s).max(metrics.row_w + pad * 2.0)
-    } else {
+    } else if show_actions {
         460.0 * s
+    } else {
+        0.0
     };
     PanelGeometry {
         metrics,
         panel_w,
-        panel_h: base_h + controls_h,
+        panel_h,
         guidance,
     }
 }
@@ -1795,6 +1948,7 @@ fn render_overlay(
     ripples: &[Ripple],
     now: Instant,
     show_controls: bool,
+    show_actions: bool,
     control_class: ControlStatusClass,
 ) -> Vec<ControlButtonHit> {
     pix.fill(Color::TRANSPARENT);
@@ -1835,47 +1989,57 @@ fn render_overlay(
         }
     }
 
-    // --- Recent actions panel (+ integrated control buttons only when actionable):
+    // --- Optional recent-actions panel (+ integrated control buttons only when actionable):
     // primary monitor top-center; if the area of interest would cover it, it moves to
-    // bottom-center. ---
-    if let Some(pm) = win
-        .monitors
-        .iter()
-        .find(|m| m.primary)
-        .or_else(|| win.monitors.first())
-    {
-        let s = pm.scale;
-        let (_, pill_h, ..) = pill_info(bold, source, s);
-        let geom = panel_geometry(bold, actions.len(), s, show_controls, control_class);
-        let panel_w = geom.panel_w;
-        let panel_h = geom.panel_h;
-        let panel_x = pm.x as f32 + (pm.w as f32 - panel_w) / 2.0;
-        let top_y = pm.y as f32 + 14.0 * s + pill_h + 9.0 * s;
-        let would_overlap = focus
-            .map(|r| {
-                r.x < panel_x + panel_w
-                    && r.x + r.w > panel_x
-                    && r.y < top_y + panel_h
-                    && r.y + r.h > top_y
-            })
-            .unwrap_or(false);
-        let log_y = if would_overlap {
-            (pm.y + pm.h) as f32 - panel_h - 14.0 * s
-        } else {
-            top_y
-        };
-        buttons = draw_log_panel(
-            pix,
-            bold,
-            regular,
-            pm,
-            s,
-            log_y,
-            actions,
-            show_controls,
-            control_class,
-            geom,
-        );
+    // bottom-center. Hidden action log still renders the compact controls panel when needed. ---
+    if show_actions || show_controls {
+        if let Some(pm) = win
+            .monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| win.monitors.first())
+        {
+            let s = pm.scale;
+            let (_, pill_h, ..) = pill_info(bold, source, s);
+            let geom = panel_geometry(
+                bold,
+                actions.len(),
+                s,
+                show_controls,
+                show_actions,
+                control_class,
+            );
+            let panel_w = geom.panel_w;
+            let panel_h = geom.panel_h;
+            let panel_x = pm.x as f32 + (pm.w as f32 - panel_w) / 2.0;
+            let top_y = pm.y as f32 + 14.0 * s + pill_h + 9.0 * s;
+            let would_overlap = focus
+                .map(|r| {
+                    r.x < panel_x + panel_w
+                        && r.x + r.w > panel_x
+                        && r.y < top_y + panel_h
+                        && r.y + r.h > top_y
+                })
+                .unwrap_or(false);
+            let log_y = if would_overlap {
+                (pm.y + pm.h) as f32 - panel_h - 14.0 * s
+            } else {
+                top_y
+            };
+            buttons = draw_log_panel(
+                pix,
+                bold,
+                regular,
+                pm,
+                s,
+                log_y,
+                actions,
+                show_controls,
+                show_actions,
+                control_class,
+                geom,
+            );
+        }
     }
 
     // --- Click ripples ---
@@ -1934,6 +2098,7 @@ fn draw_log_panel(
     panel_y: f32,
     actions: &VecDeque<LogEntry>,
     show_controls: bool,
+    show_actions: bool,
     control_class: ControlStatusClass,
     geom: PanelGeometry,
 ) -> Vec<ControlButtonHit> {
@@ -1981,66 +2146,68 @@ fn draw_log_panel(
         1.0 * s,
     );
 
-    if let Some(f) = bold {
-        draw_text(
-            pix,
-            f,
-            title_size,
-            panel_x + pad,
-            panel_y + pad + title_size * 0.92,
-            [125, 211, 252, 235],
-            title,
-        );
-    }
-
-    let mut row_y = panel_y + pad + title_h + 4.0 * s;
-    if actions.is_empty() {
-        if let Some(f) = regular {
+    if show_actions {
+        if let Some(f) = bold {
             draw_text(
                 pix,
                 f,
-                row_size,
+                title_size,
                 panel_x + pad,
-                text_baseline(f, row_size, row_y + row_h / 2.0),
-                [148, 163, 184, 225],
-                "No actions yet",
+                panel_y + pad + title_size * 0.92,
+                [125, 211, 252, 235],
+                title,
             );
         }
-    } else {
-        for a in actions {
-            let cy = row_y + row_h / 2.0;
-            fill_circle(
-                pix,
-                panel_x + pad + bullet,
-                cy,
-                bullet,
-                col(56, 189, 248, 255),
-            );
+
+        let mut row_y = panel_y + pad + title_h + 4.0 * s;
+        if actions.is_empty() {
             if let Some(f) = regular {
-                let time_w = text_width(f, time_size, &a.time);
-                let text_x = panel_x + pad + bullet * 2.0 + gap;
-                let max_text_w = (panel_x + panel_w - pad - time_w - 10.0 * s) - text_x;
-                let fitted = fit_text(f, row_size, &a.text, max_text_w);
                 draw_text(
                     pix,
                     f,
                     row_size,
-                    text_x,
-                    text_baseline(f, row_size, cy),
-                    [226, 232, 240, 245],
-                    &fitted,
-                );
-                draw_text(
-                    pix,
-                    f,
-                    time_size,
-                    panel_x + panel_w - pad - time_w,
-                    text_baseline(f, time_size, cy),
+                    panel_x + pad,
+                    text_baseline(f, row_size, row_y + row_h / 2.0),
                     [148, 163, 184, 225],
-                    &a.time,
+                    "No actions yet",
                 );
             }
-            row_y += row_h;
+        } else {
+            for a in actions {
+                let cy = row_y + row_h / 2.0;
+                fill_circle(
+                    pix,
+                    panel_x + pad + bullet,
+                    cy,
+                    bullet,
+                    col(56, 189, 248, 255),
+                );
+                if let Some(f) = regular {
+                    let time_w = text_width(f, time_size, &a.time);
+                    let text_x = panel_x + pad + bullet * 2.0 + gap;
+                    let max_text_w = (panel_x + panel_w - pad - time_w - 10.0 * s) - text_x;
+                    let fitted = fit_text(f, row_size, &a.text, max_text_w);
+                    draw_text(
+                        pix,
+                        f,
+                        row_size,
+                        text_x,
+                        text_baseline(f, row_size, cy),
+                        [226, 232, 240, 245],
+                        &fitted,
+                    );
+                    draw_text(
+                        pix,
+                        f,
+                        time_size,
+                        panel_x + panel_w - pad - time_w,
+                        text_baseline(f, time_size, cy),
+                        [148, 163, 184, 225],
+                        &a.time,
+                    );
+                }
+                row_y += row_h;
+            }
         }
     }
 
@@ -2247,21 +2414,117 @@ mod tests {
     }
 
     #[test]
+    fn action_log_is_hidden_by_default_and_opt_in_explicit() {
+        assert!(!parse_true_flag(None));
+        assert!(!parse_true_flag(Some("")));
+        assert!(!parse_true_flag(Some("0")));
+        assert!(!parse_true_flag(Some("false")));
+        assert!(!parse_true_flag(Some("off")));
+        assert!(!parse_true_flag(Some("no")));
+        assert!(!parse_true_flag(Some("random")));
+        assert!(parse_true_flag(Some("1")));
+        assert!(parse_true_flag(Some(" true ")));
+        assert!(parse_true_flag(Some("YES")));
+        assert!(parse_true_flag(Some("On")));
+    }
+
+    #[test]
+    fn explicit_hold_keeps_overlay_and_controls_visible_between_calls() {
+        // Explicit starting hold keeps the indicator/controls visible even with no active batch
+        // and after the normal post-batch grace period.
+        assert!(is_overlay_visible(false, 0, true, false, false));
+        assert!(shows_controls(0, true, false));
+        // Without hold, visibility still depends on active batch/grace as before.
+        assert!(!is_overlay_visible(false, 0, false, false, false));
+        assert!(is_overlay_visible(false, 0, false, false, true));
+        assert!(is_overlay_visible(false, 1, false, false, false));
+        assert!(!shows_controls(0, false, false));
+        assert!(shows_controls(1, false, false));
+        // Pause/emergency always wins, even with JUMP_OVERLAY=0 / no hold / no batch.
+        assert!(is_overlay_visible(true, 0, false, true, false));
+        assert!(shows_controls(0, false, true));
+    }
+
+    #[test]
+    fn holder_ids_are_unique_and_nonzero() {
+        let a = new_holder_id();
+        let b = new_holder_id();
+        assert_ne!(a, 0);
+        assert_ne!(b, 0);
+        assert_ne!(a, b);
+    }
+
+    #[test]
     fn panel_geometry_fits_controls_inside_panel() {
         for scale in [0.5f32, 1.0, 1.25, 1.5, 2.0, 2.5, 4.0] {
-            let without = panel_geometry(None, 2, scale, false, ControlStatusClass::Running);
+            let without = panel_geometry(
+                None,
+                2,
+                scale,
+                false,
+                true,
+                ControlStatusClass::Running,
+            );
             assert_eq!(without.panel_w, 460.0 * scale);
             assert!(without.guidance.is_none());
-            let running = panel_geometry(None, 2, scale, true, ControlStatusClass::Running);
+            let running = panel_geometry(
+                None,
+                2,
+                scale,
+                true,
+                true,
+                ControlStatusClass::Running,
+            );
             assert!(running.panel_w >= running.metrics.row_w + 28.0 * scale - 0.01);
             assert!(running.panel_h > without.panel_h);
             assert!(running.guidance.is_none());
-            let paused = panel_geometry(None, 2, scale, true, ControlStatusClass::Paused);
+            let paused = panel_geometry(
+                None,
+                2,
+                scale,
+                true,
+                true,
+                ControlStatusClass::Paused,
+            );
             assert!(paused.guidance.is_some());
             assert!(paused.panel_h > running.panel_h);
             for i in 0..4 {
                 assert!(running.metrics.widths[i] >= 62.0 * scale);
             }
+
+            // Hidden action log: no panel at all when idle, compact controls-only panel when
+            // actionable (smaller than showing actions, still fits all four buttons).
+            let hidden_idle = panel_geometry(
+                None,
+                2,
+                scale,
+                false,
+                false,
+                ControlStatusClass::Running,
+            );
+            assert_eq!(hidden_idle.panel_h, 0.0);
+            assert_eq!(hidden_idle.panel_w, 0.0);
+            let hidden_running = panel_geometry(
+                None,
+                2,
+                scale,
+                true,
+                false,
+                ControlStatusClass::Running,
+            );
+            assert!(hidden_running.panel_h > 0.0);
+            assert!(hidden_running.panel_h < running.panel_h);
+            assert!(hidden_running.panel_w >= hidden_running.metrics.row_w + 28.0 * scale - 0.01);
+            let hidden_paused = panel_geometry(
+                None,
+                2,
+                scale,
+                true,
+                false,
+                ControlStatusClass::Paused,
+            );
+            assert!(hidden_paused.panel_h > hidden_running.panel_h);
+            assert!(hidden_paused.guidance.is_some());
         }
     }
 

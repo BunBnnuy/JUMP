@@ -96,7 +96,7 @@ The same effect can be achieved without `launch`: `jump.press("win+r")` plus `ju
 
 ### 2. Critical — `execute` is a full-control capability, with no policy
 
-The MCP server exposes two tools: `execute` and `help` (`crates/jump-mcp/src/main.rs`). `help` only returns the API markdown. All the power is in `execute({ code, timeoutMs? })`.
+The MCP server exposes four tools: the two CodeMode tools `execute` and `help`, plus optional lifecycle tools `starting`/`done` (`crates/jump-mcp/src/main.rs`). `help` only returns the API markdown; `starting`/`done` only hold/release the on-screen activity indicator and safety controls (they fail closed during emergency stop and grant no permissions). All the desktop power is in `execute({ code, timeoutMs? })`.
 
 There is no:
 

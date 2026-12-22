@@ -1,14 +1,14 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Builds the JUMP v0.0.1 Windows x64 portable ZIP from a prebuilt jump.exe and
+    Builds the JUMP v0.0.2 Windows x64 portable ZIP from a prebuilt jump.exe and
     the checked-in template.
 
 .DESCRIPTION
     The template under scripts/release/template is binary-free. This script
     copies the template, injects the supplied Windows x64 executable as
     payload/jump.exe, validates its PE architecture, writes SHA256SUMS.txt, and
-    creates a ZIP whose top-level folder is JUMP-v0.0.1-windows-x64.
+    creates a ZIP whose top-level folder is JUMP-v0.0.2-windows-x64.
 
     No network access is used and no binary is committed or installed into the
     real LocalAppData directory. Output files are written only under the
@@ -18,7 +18,7 @@
     Path to the prebuilt Windows x64 jump.exe to package.
 
 .PARAMETER OutputDirectory
-    Directory in which to write JUMP-v0.0.1-windows-x64.zip and its .sha256
+    Directory in which to write JUMP-v0.0.2-windows-x64.zip and its .sha256
     sidecar. The directory is created if needed.
 
 .PARAMETER Force
