@@ -1,3 +1,5 @@
+mod http;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -48,8 +50,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Run the MCP server over stdio (for MCP clients). This is the main mode.
-    Mcp,
+    /// Run the MCP server over stdio by default, or over Streamable HTTP with `--transport http`.
+    Mcp(http::McpArgs),
     /// Run a computer-use task through the OpenCode OpenAI-compatible API (test harness).
     Agent {
         /// Task for the agent (quote it).
@@ -416,21 +418,29 @@ fn codemode_policy_config_error() -> Option<String> {
     }
 }
 
+fn load_policy_summary() -> PolicySummary {
+    let mut policy = PolicySummary::from_env();
+    // Prefer the authoritative CodeMode parser's configuration error so the
+    // server fails closed identically before spawning any script work.
+    if let Some(err) = codemode_policy_config_error() {
+        policy.config_error = Some(err);
+    }
+    if let Some(err) = policy.config_error() {
+        eprintln!("[jump] MCP policy configuration error (all operations fail closed): {err}");
+    }
+    policy
+}
+
 impl JumpServer {
     fn new() -> anyhow::Result<Self> {
-        let mut policy = PolicySummary::from_env();
-        // Prefer the authoritative CodeMode parser's configuration error so the
-        // server fails closed identically before spawning any script work.
-        if let Some(err) = codemode_policy_config_error() {
-            policy.config_error = Some(err);
-        }
-        if let Some(err) = policy.config_error() {
-            eprintln!("[jump] MCP policy configuration error (all operations fail closed): {err}");
-        }
-        Ok(Self {
-            policy,
-            executes: Arc::new(Semaphore::new(MAX_IN_FLIGHT_EXECUTES)),
-        })
+        Ok(Self::from_policy(
+            load_policy_summary(),
+            Arc::new(Semaphore::new(MAX_IN_FLIGHT_EXECUTES)),
+        ))
+    }
+
+    pub(crate) fn from_policy(policy: PolicySummary, executes: Arc<Semaphore>) -> Self {
+        Self { policy, executes }
     }
 }
 
@@ -727,7 +737,7 @@ fn apply_source_from_client_info(client: Option<Implementation>) {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Some(Cmd::Mcp) => cmd_mcp().await,
+        Some(Cmd::Mcp(args)) => http::run_mcp(args).await,
         Some(Cmd::Agent {
             task,
             model,
@@ -765,7 +775,7 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn cmd_mcp() -> anyhow::Result<()> {
+pub(crate) async fn serve_stdio_mcp() -> anyhow::Result<()> {
     // Desktop state initializes lazily: startup, handshake, tools/list, help, invalid
     // input, policy-denied scripts, and pure scripts create no overlay windows, no input
     // hooks, no captures, and no app-cache prewarm. On the first policy-permitted desktop

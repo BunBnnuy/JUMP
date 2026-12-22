@@ -6,7 +6,7 @@
 
 JUMP connects an AI agent to your Windows desktop through the Model Context Protocol (MCP). In a single call, the agent can launch an app, wait for a window to appear, inspect its controls, and verify the result. The agent decides what to do, and JUMP carries out the actions locally.
 
-**Working MVP** · Windows 10/11 x64 · Rust · QuickJS · MCP over stdio
+**Working MVP** · Windows 10/11 x64 · Rust · QuickJS · MCP over stdio · optional Streamable HTTP launcher for Windows
 
 [Installation](#installation) · [JavaScript API](crates/jump-codemode/src/help.md) · [Technical guide](docs/GUIDE.md) · [Roadmap](#roadmap)
 
@@ -46,6 +46,42 @@ Configure your MCP client to launch the executable with the `mcp` argument. Repl
 ```
 
 The [configuration guide](docs/GUIDE.md#using-jump-as-an-mcp-server) includes examples for OpenCode, Claude Desktop, and Codex.
+
+### Optional Windows HTTP launcher (PowerShell)
+
+For clients that connect to an MCP server over Streamable HTTP, the opt-in scripts in [`scripts/http/`](scripts/http/) install a per-user server under `%LOCALAPPDATA%\JUMP\http` and register the `JUMP-HTTP` Scheduled Task to start it at **current-user logon in that user's interactive desktop session**. They require a `jump.exe` that implements the HTTP contract `jump mcp --transport http --host 127.0.0.1 --port 8765 --path /mcp --max-sessions 4 --session-timeout 900`; they do not add HTTP support to a binary without it and do not modify Rust source. **stdio (`jump.exe mcp`) remains the default and recommended local transport.**
+
+```powershell
+# Run in the target user's interactive Windows PowerShell 5.1 desktop session (no admin rights).
+# Installs for the current user, starts now and at logon, and verifies GET /health.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\http\install.ps1 `
+  -Executable .\target\release\jump.exe -Profile observe
+
+# Lifecycle (installed copies also live in %LOCALAPPDATA%\JUMP\http)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\http\start.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\http\stop.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\http\uninstall.ps1
+
+# Authenticated readiness probe; read the token locally without echoing it.
+$token = (Get-Content -Raw "$env:LOCALAPPDATA\JUMP\http\secrets\http-token").Trim()
+Invoke-RestMethod 'http://127.0.0.1:8765/ready' -Headers @{ Authorization = "Bearer $token" }
+```
+
+- The launcher injects the HTTP contract environment (`JUMP_TRANSPORT`, `JUMP_HTTP_HOST`, `JUMP_HTTP_PORT`, `JUMP_HTTP_PATH`, `JUMP_HTTP_MAX_SESSIONS`, `JUMP_HTTP_SESSION_TIMEOUT`, `JUMP_HTTP_TOKEN`, plus the trusted `JUMP_PROFILE`/optional `JUMP_ALLOWED_OPS`) directly into the child process environment. It does **not** read `.env` or assume automatic dotenv loading.
+- The installer generates a random token, stores it only in `secrets\http-token` with a current-user-only protected ACL, and never prints, logs, or passes it on the command line. Config, logs, and PID files are ACL-restricted; logs are rotated. The installer also checks that the running server answers a bounded real `GET /health` (`200 {"status":"ok"}`) and verifies rollback postconditions (task/root/processes gone) before claiming rollback success. `/mcp` and `/ready` require a single `Authorization: Bearer <token>` header; `/health` is the static unauthenticated liveness probe. `/ready` returns `200 {"status":"ready"}` only while listening with a valid policy and `503 {"status":"draining"}` while draining or when `JUMP_PROFILE`/`JUMP_ALLOWED_OPS` is invalid; it is not a desktop-readiness check. `stop.ps1` only terminates server processes verified by install path and CIM command line (`mcp --transport http`); unverifiable candidates are left alone and reported as failure.
+- Sessionful HTTP sessions are bounded by `--max-sessions` and `--session-timeout`; a full quota returns `503 {"error":"session_limit_reached"}` with `Retry-After: 1` (including concurrent `initialize` races). Stateless MCP requests (protocol `2026-07-28`, no `Mcp-Session-Id`) do not consume session quota or expire, but still require auth/Host/Origin, obey the 1 MiB body limit, and share the global semaphore of 8 in-flight `execute` calls (excess returns a `server busy` tool error, not queued).
+- Task Scheduler runs the launcher with the Interactive logon type and Limited run level, with restart-on-failure every minute (up to 999 attempts). It runs only while that user is logged into an interactive session (not a service/session 0), and ends at logoff; lock screen/UAC/elevated-window and multi-session/RDP limitations apply. `stop.ps1` disables the task until `start.ps1` re-enables it.
+- Listen on loopback (`127.0.0.1`) by default and use a VPN or authenticated tunnel for remote access. For example, forward the same port over SSH with keepalives and forwarding-failure checks: `ssh -N -T -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 user@windows-host`. OpenSSH does not auto-reconnect by itself; use a supervised reconnect loop, note that tunnels do not auto-start at logon/reboot, and keep the same port end-to-end so the HTTP `Host` header matches. See [SSH tunnel reconnection and limits](docs/HTTP.md#ssh-tunnel-reconnection-and-limits). Binding a specific VPN address requires `-AllowNonLoopback`; the scripts do not validate that the address is private/VPN and **never open or modify Windows Firewall**; add any restricted firewall rule manually and see [docs/HTTP.md](docs/HTTP.md#vpn-tunnel-and-restricted-firewall-guidance). There is no TLS/HTTP2, rate limit, or custom slow-header/body timeout; proxies must preserve exact `Host`/`Origin` and duplicate headers. Trust is the same Windows user account: ACLs do not isolate from same-user processes or administrators, the token is static until reinstall, and one token grants the configured profile and all sessions.
+- `observe` is the default and recommended starting profile for HTTP clients. An observe-safe CodeMode capture call is:
+
+  ```js
+  const shot = await jump.screenshot({ monitor: "all", maxWidth: 0 });
+  return { width: shot.width, height: shot.height, mime: shot.mime, jpegBytes: shot.jpegBytes, backend: shot.backend };
+  ```
+
+  A real remote validation call over an SSH tunnel returned one attached JPEG at 1920x1200 (407,124 bytes) in `observe`; image content was checked in memory and not saved or published. See [CodeMode capture example](docs/HTTP.md#codemode-capture-example-observe) and [validation and known limits](docs/HTTP.md#validation-and-known-limits).
+
+See [docs/HTTP.md](docs/HTTP.md) for the full contract, trust/limits, client examples, VPN/tunnel and restricted-firewall guidance, token handling, logs, and session/stdio limitations.
 
 ### Trusted launcher permissions
 
@@ -103,7 +139,7 @@ CodeMode lets the agent combine multiple `jump.*` calls in JavaScript. Each exec
 
 ## Current features
 
-The following capabilities are implemented in the current source tree. This documentation pass did not build or run tests or validate live interactive Windows behavior; treat real-desktop behavior as pending integration verification.
+The following capabilities are implemented in the current source tree. Noninteractive workspace checks and unit tests pass, and the scoped HTTP launcher validation is documented in [docs/HTTP.md](docs/HTTP.md#validation-and-known-limits); comprehensive live interactive Windows behavior beyond that scope remains pending integration verification.
 
 | Area | What is implemented |
 | --- | --- |
@@ -134,11 +170,11 @@ Keep each `keyDown` and its matching `keyUp` in the same `execute` call. JUMP tr
 
 **Data lifecycle and privacy.** CodeMode never takes automatic screenshots and never writes captured images to disk. Explicit `jump.screenshot` calls attach images in memory only for the current `execute` call; the MCP server returns them in the tool result, and the calling client/provider decides whether to forward or retain them. Every managed batch exit path releases owned inputs, drops cached DXGI frames and the UIA snapshot cache, releases control ownership, ends overlay activity, and clears host images, logs, marks, coordinate space, and UIA selection. Returned images and results held by callers outlive that cleanup. Other CLI commands (`jump repl`, `jump agent`, `jump doctor`) have their own artifact behavior under `.jump` and are separate from the MCP server.
 
-Internal `type` paste preserves and restores compatible memory-backed clipboard formats by default, but only if the clipboard sequence number still matches the sequence after JUMP wrote the paste text; if safe restoration is not possible it leaves the clipboard untouched and falls back to Unicode typing. Direct `clipboard.read`/`clipboard.write` are high-impact operations that access full clipboard text (bounded to 4,000,000 UTF-16 units), and `write` replaces the clipboard by design. Protected UIA fields suppress values from reads, value filters, and `uia.setValue`/`uia.fill` responses (which return an empty `value` for them), but labels are not redacted and detection is heuristic. Saved-flow integrity uses an adjacent SHA-256 trust record with no OS ACL or secret key; a same-user process that can write both files can rewrite trust, simultaneous writers are not locked, and reparse checks reduce but do not eliminate OS-level TOCTOU races. The app index cache has no cryptographic signature, is skipped when elevated, and is re-validated for launch targets via authoritative sources. `cargo check --workspace --locked` and `cargo test --workspace --locked` pass for the noninteractive unit tests (policy, cache validation, privacy helpers, CodeMode bridge, MCP request handling, overlay/control helpers); live interactive desktop behavior remains unverified.
+Internal `type` paste preserves and restores compatible memory-backed clipboard formats by default, but only if the clipboard sequence number still matches the sequence after JUMP wrote the paste text; if safe restoration is not possible it leaves the clipboard untouched and falls back to Unicode typing. Direct `clipboard.read`/`clipboard.write` are high-impact operations that access full clipboard text (bounded to 4,000,000 UTF-16 units), and `write` replaces the clipboard by design. Protected UIA fields suppress values from reads, value filters, and `uia.setValue`/`uia.fill` responses (which return an empty `value` for them), but labels are not redacted and detection is heuristic. Saved-flow integrity uses an adjacent SHA-256 trust record with no OS ACL or secret key; a same-user process that can write both files can rewrite trust, simultaneous writers are not locked, and reparse checks reduce but do not eliminate OS-level TOCTOU races. The app index cache has no cryptographic signature, is skipped when elevated, and is re-validated for launch targets via authoritative sources. `cargo check --workspace --locked` and `cargo test --workspace --locked` pass for the noninteractive unit tests (policy, cache validation, privacy helpers, CodeMode bridge, MCP request handling, HTTP transport/session handling, overlay/control helpers); comprehensive live interactive desktop behavior beyond the scoped HTTP validation remains unverified.
 
 ## Roadmap
 
-Status reflects the current source tree. Checked items have implementation code present and pass the noninteractive workspace check and unit tests, but **live interactive Windows behavior has not been verified**; no desktop operations were performed. Unchecked items are not done. Nothing here is a claim of complete security.
+Status reflects the current source tree. Checked items have implementation code present and pass the noninteractive workspace check and unit tests, but **comprehensive live interactive Windows behavior has not been verified** beyond the scoped HTTP validation in [docs/HTTP.md](docs/HTTP.md#validation-and-known-limits); nothing here is a claim of complete security.
 
 - [x] **Execution lifecycle — code present; live behavior unverified.** Managed `execute` batches with stable IDs and terminal states, policy checks, timeouts/budgets, checkpoints, structured errors, and per-batch cleanup on success, error, timeout, cancellation, and unwinding.
 - [x] **Permissions and trust — code present; live behavior unverified.** Trusted-launcher `observe`/`supervised`/`autonomous` profiles, `JUMP_ALLOWED_OPS`, fail-closed invalid configuration, elevated-flow denial, saved-flow SHA-256 trust records and explicit operator digest approval, and validated app-cache launch resolution.
@@ -147,13 +183,14 @@ Status reflects the current source tree. Checked items have implementation code 
 - [x] **User takeover — code present; live behavior unverified.** Physical input takeover pauses at checkpoints, releases held keys, discards stale screenshots/click space/marks/UIA selection, and requires `Continue` with an unchanged foreground window.
 - [x] **Emergency stop - code present; live behavior unverified.** `Emergency stop` button in the activity overlay or physical `Ctrl+Alt+Pause` cancels queued waiters and active batches at checkpoints, releases held inputs, and keeps automation suspended until manual `Reactivate manually` rearm.
 - [x] **On-screen controls - code present; live behavior verified in this session.** `Pause`/`Continue`/`Emergency stop`/`Reactivate manually` buttons are drawn inside the activity overlay's actions panel only while a batch is active or paused/emergency-stopped; the overlay forces itself visible while paused/emergency-stopped (even with `JUMP_OVERLAY=0`), passes mouse input through outside the visible buttons, is excluded from captures, and keeps the reported/unverified client label on its pill.
-- [ ] **Validation and remaining hardening — noninteractive checks pass; live validation pending.** `cargo check --workspace --locked` and noninteractive `cargo test --workspace --locked` pass (88 unit tests); still verify live multi-instance, multi-monitor/DPI, interruption, clipboard, capture, native-control, and performance behavior on interactive Windows and exercise equal-risk edge cases. Known limits remain: cooperative cancellation cannot interrupt a blocking native call, process crashes skip cleanup, the flow trust sidecar has no OS ACL/secret-key protection against a same-user writer, and control coordination is session-local.
+- [ ] **Validation and remaining hardening - noninteractive checks pass; live validation pending.** `cargo check --workspace --locked` and noninteractive `cargo test --workspace --locked` pass (117 unit tests, including 31 for the MCP server and HTTP transport); HTTP launcher validation is summarized in [docs/HTTP.md](docs/HTTP.md#validation-and-known-limits). Still verify comprehensive live multi-instance, multi-monitor/DPI, interruption, clipboard, capture, native-control, and performance behavior on interactive Windows and exercise equal-risk edge cases. Known limits remain: cooperative cancellation cannot interrupt a blocking native call, process crashes skip cleanup, the flow trust sidecar has no OS ACL/secret-key protection against a same-user writer, and control coordination is session-local.
 
 Development focuses on the MCP server. The optional commands for testing with external AI models run independently of the server.
 
 ## Documentation
 
 - [Technical guide and auxiliary commands](docs/GUIDE.md)
+- [HTTP launcher on Windows: interactive install, auth, /ready, SSH tunnel reconnection, validation and limits](docs/HTTP.md)
 - [CodeMode API reference](crates/jump-codemode/src/help.md)
 - [MVP security audit](docs/SECURITY-AUDIT.md)
 - [Original technical plan](docs/PLAN.md) · Historical context. This README summarizes the current scope.

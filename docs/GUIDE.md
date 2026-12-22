@@ -14,6 +14,8 @@ section before enabling autonomous mode.
 ## Requirements
 
 - Windows 10/11 x64 and an interactive desktop session (it does not work as a session 0 service).
+- Windows PowerShell 5.1 for the optional per-user HTTP launcher scripts in
+  [`scripts/http/`](../scripts/http/); see [docs/HTTP.md](HTTP.md).
 - Stable Rust with the MSVC toolchain (tested with 1.99) and Visual Studio Build Tools (C++).
 - PowerShell 5.1 only to enumerate UWP/MSIX apps when the Start Menu app index is scanned. JUMP
   resolves `powershell.exe` from the Windows system directory, never from `PATH`.
@@ -164,6 +166,19 @@ rejected by the MCP server; policy enforcement also re-runs inside CodeMode for 
 | `JUMP_OVERLAY_GRACE_MS` | `5000` | Decorative overlay linger time after a batch (clamped 500–60000 ms). |
 | `JUMP_OVERLAY_SHOW_IN_CAPTURE` | `0` | Debug only: shows the decorative layer in captures; safety controls remain excluded. |
 | `JUMP_CAPTURE` | `auto` | Capture backend: `auto` (DXGI with GDI fallback), `dxgi`, or `gdi`. |
+| `JUMP_TRANSPORT` | unset (`stdio` default) | Optional transport selection set by the HTTP launcher (`http`). |
+| `JUMP_HTTP_HOST` | unset | HTTP bind IP literal; the Windows launcher default is `127.0.0.1`. |
+| `JUMP_HTTP_PORT` | unset | HTTP TCP port; launcher default `8765` (1024-65535). |
+| `JUMP_HTTP_PATH` | unset | HTTP MCP path; launcher default `/mcp`. |
+| `JUMP_HTTP_MAX_SESSIONS` | unset | Maximum concurrent HTTP sessions; launcher default `4`. |
+| `JUMP_HTTP_SESSION_TIMEOUT` | unset | HTTP session timeout in seconds; launcher default `900`. |
+| `JUMP_HTTP_TOKEN` | unset | Bearer token for remote HTTP requests; generated into an ACL-protected file and injected by the launcher only. |
+
+The optional Windows PowerShell scripts in [`scripts/http/`](../scripts/http/) inject the HTTP
+variables and `JUMP_PROFILE`/optional `JUMP_ALLOWED_OPS` directly into the server process
+environment. They never rely on automatic `.env` loading. See [docs/HTTP.md](HTTP.md) for the
+CLI/environment contract, installation, token/ACL handling, endpoints (`/mcp`, `/health`,
+`/ready`), VPN/tunnel and restricted-firewall guidance, client setup, and session limits.
 
 ### Saved-flow integrity
 
@@ -323,9 +338,11 @@ JUMP_AGENT_MODEL=deepseek-v4.1-flash-fast
 
 `jump agent` / `jump models` / `jump doctor` load `.env` by searching upward from the current
 directory, and for those provider keys `.env` values take priority over inherited environment
-variables. **Do not put security controls in `.env`** (`JUMP_PROFILE`, `JUMP_ALLOWED_OPS`,
-`JUMP_FLOW_APPROVED_DIGEST(S)`, `JUMP_FLOWS_DIR`, etc.). The MCP policy reads the process
-environment only; configure permissions and approvals in the trusted launcher environment.
+variables. **Do not put security controls or HTTP settings in `.env`** (`JUMP_PROFILE`,
+`JUMP_ALLOWED_OPS`, `JUMP_FLOW_APPROVED_DIGEST(S)`, `JUMP_FLOWS_DIR`, `JUMP_HTTP_*`, etc.). The
+MCP policy reads the process environment only; configure permissions and approvals in the trusted
+launcher environment. The optional Windows HTTP launcher injects its HTTP variables itself and
+never assumes dotenv support; the token belongs only in its ACL-protected token file.
 `JUMP_AGENT_REASONING` or `--reasoning` sets optional reasoning effort for `jump agent`.
 
 `jump agent` saves `run.json` and screenshots under `.jump/runs/run-*/` and sends screenshots and
@@ -351,6 +368,88 @@ Unknown JSON fields in `execute`/`help` arguments are rejected. MCP annotations 
 as destructive/not read-only and `help` as read-only.
 
 API reference: [`crates/jump-codemode/src/help.md`](../crates/jump-codemode/src/help.md).
+
+### Optional HTTP transport on Windows (PowerShell launcher)
+
+`jump.exe mcp` over **stdio** remains the default and recommended local transport. For remote or
+long-lived HTTP use, the opt-in scripts in [`scripts/http/`](../scripts/http/) install, start, stop,
+and uninstall a per-user Windows HTTP server. They require a `jump.exe` implementing this contract:
+
+```text
+jump.exe mcp --transport http --host 127.0.0.1 --port 8765 --path /mcp --max-sessions 4 --session-timeout 900
+```
+
+The launcher injects `JUMP_TRANSPORT=http`, `JUMP_HTTP_HOST`, `JUMP_HTTP_PORT`, `JUMP_HTTP_PATH`,
+`JUMP_HTTP_MAX_SESSIONS`, `JUMP_HTTP_SESSION_TIMEOUT`, `JUMP_HTTP_TOKEN`, `JUMP_PROFILE` (default
+`observe`), and optional `JUMP_ALLOWED_OPS` directly into the child process, without reading `.env`
+or writing persistent environment variables. A per-user Scheduled Task starts it at logon in the
+current user's **interactive session** (`Interactive` token, `Limited`, restart on failure every
+minute up to 999 attempts). It is not a service/session 0, ends at logoff, and does not bypass
+lock-screen, UAC, elevated-window, or single-desktop/session limitations.
+
+- Install from the repository root in the target user's interactive Windows PowerShell 5.1 desktop
+  session (no administrator rights): `powershell.exe -NoProfile -ExecutionPolicy Bypass -File
+  .\scripts\http\install.ps1 -Executable .\target\release\jump.exe -Profile observe` (optional
+  `-BindAddress`, `-AllowNonLoopback`, `-Port`, `-Path`, `-MaxSessions`, `-SessionTimeoutSeconds`,
+  `-AllowedOps`). Installation starts the server immediately, verifies the PID and a bounded real
+  `GET /health`, and rolls back task/files/processes if the binary or probe fails. Reinstalling
+  requires uninstalling first; uninstall and reinstall rotates the token.
+- Lifecycle: `.\scripts\http\start.ps1`, `.\scripts\http\stop.ps1`, and
+  `.\scripts\http\uninstall.ps1` (installed under `%LOCALAPPDATA%\JUMP\http`). `stop.ps1` disables
+  the task so it does not restart; `start.ps1` re-enables it.
+- The installer generates a random token and stores it only in `secrets\http-token` with a
+  protected ACL limited to the current user (config, logs, and PID files are ACL-restricted too).
+  Scripts never print or log the token and never pass it on a command line. The launcher always
+  injects it; `/mcp` and `/ready` require a single `Authorization: Bearer <token>` header (`401`
+  + `WWW-Authenticate: Bearer` otherwise), while `/health` is the static unauthenticated liveness
+  probe returning `{"status":"ok"}`. `/ready` returns `{"status":"ready"}` only when listening and
+  policy configuration is valid; it returns `503 {"status":"draining"}` while draining or when
+  `JUMP_PROFILE`/`JUMP_ALLOWED_OPS` is invalid, and never checks the desktop. Do not place tokens
+  in `.env`, URLs, or logs. A direct loopback CLI bind without a token allows unauthenticated
+  `/mcp` but `/ready` still returns `401`; the launcher always sets a token.
+- The installer waits for the verified server PID and a bounded real `GET /health`, and verifies
+  rollback of task/files/processes before reporting success. `stop.ps1` only stops server
+  processes whose install path and CIM command line (`mcp --transport http`) are verified; if
+  identity cannot be verified it refuses to kill and reports failure.
+- Sessionful HTTP sessions are bounded by `--max-sessions` and `--session-timeout`; when full,
+  session-creating `initialize` returns `503 {"error":"session_limit_reached"}` with
+  `Retry-After: 1` (including concurrent races). Stateless MCP requests (protocol `2026-07-28`,
+  no `Mcp-Session-Id`) do not create sessions and are not subject to session quota/expiry, but
+  still obey auth, Host/Origin, the 1 MiB body limit, and the shared global semaphore of 8
+  in-flight `execute` calls (excess returns a `server busy` tool error, not queued). Each session
+  has an isolated worker/transport; all sessions act on the same user's interactive desktop.
+- Default binding is loopback `127.0.0.1`. Use a VPN or authenticated tunnel for remote access.
+  For SSH, keep the same port on both ends so `Host` matches, enable keepalives and
+  `ExitOnForwardFailure=yes`, and use an external reconnect loop because OpenSSH exits on failure
+  and tunnels are runtime processes, not persistent services:
+  `ssh -N -T -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 user@windows-host`.
+  See [SSH tunnel reconnection and limits](HTTP.md#ssh-tunnel-reconnection-and-limits). If binding
+  a specific VPN address with `-AllowNonLoopback`, configure a **restricted** inbound firewall
+  rule manually (VPN address, trusted remote address, TCP 8765, Private profile). The scripts
+  **never open or modify Windows Firewall**, reject wildcard binds, and do not validate that a
+  specific bind address is private/VPN. There is no TLS/HTTP2, rate limit, custom slow-header/body
+  timeout, or configurable Host/Origin/CORS allowlist; proxies must preserve exact `Host`/`Origin`
+  and duplicate headers.
+- Trust boundary is the current Windows user account, not isolation between processes: ACLs
+  protect against other standard users, but same-user processes and administrators can read the
+  token/config/logs, inspect process memory/environment, or take ownership. The token is static
+  until reinstall with no per-client identity or hot revocation; one token grants the configured
+  profile and all sessions. Logs may contain sensitive desktop data. Use a standard account and
+  `observe` unless a trusted client needs more.
+- **Observe-safe CodeMode capture example** (same CodeMode tool over stdio or Streamable HTTP):
+
+  ```js
+  const shot = await jump.screenshot({ monitor: "all", maxWidth: 0 });
+  return { width: shot.width, height: shot.height, mime: shot.mime, jpegBytes: shot.jpegBytes, backend: shot.backend };
+  ```
+
+  In the 2026-12-22 validation, a remote `execute` call over the tunneled HTTP endpoint in
+  `observe` returned an attached JPEG at 1920x1200 (407,124 bytes), checked in memory and not
+  saved or published. See [CodeMode capture example](HTTP.md#codemode-capture-example-observe)
+  and [validation and known limits](HTTP.md#validation-and-known-limits).
+- See [docs/HTTP.md](HTTP.md) for the full installation steps, trust/limits, client header
+  examples, VPN/tunnel and restricted-firewall example, `-KeepLogs` cleanup note, token
+  retrieval, log locations, session/stateless semantics, validation results, and stdio comparison.
 
 ## Commands
 
@@ -440,7 +539,15 @@ same CodeMode sandbox with policy checks on nested operations. Flow names are va
 
 - `.env` is git-ignored and contains no keys in the repository examples. The MCP server does not
   read `.env` or make network calls; only `jump agent` / `models` / `doctor` contact the
-  configured provider.
+  configured provider. The optional HTTP launcher injects its contract environment directly and
+  reads the ACL-protected token file; it never prints the token or modifies firewall rules.
+- The optional HTTP launcher runs only in the current user's interactive desktop session via a
+  per-user Scheduled Task. Its token/config/log ACLs protect against other standard Windows users
+  but not against same-user processes or administrators taking ownership; there is no per-client
+  identity, hot token revocation, TLS, rate limit, or custom slow-header timeout, and one token
+  grants all sessions and the configured profile. Logs may contain sensitive operational data.
+  Use a VPN or tunnel and manual restricted firewall rules for remote access; proxies must
+  preserve exact `Host`/`Origin` and duplicate headers; do not expose plain HTTP publicly.
 - The QuickJS sandbox exposes no general filesystem, network, or process bindings: only `jump.*`,
   `console`, `help`, and bounded saved flows. Desktop operations still act on the real session:
   use a standard user account and a test session/VM, and enable `autonomous` only for trusted
