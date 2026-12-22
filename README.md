@@ -12,6 +12,17 @@ JUMP connects an AI agent to your Windows desktop through the Model Context Prot
 
 ## Installation
 
+### Windows x64 prebuilt (no Rust required)
+
+Download JUMP v0.0.1 for Windows x64 from [GitHub Releases](https://github.com/BunBnnuy/JUMP/releases/tag/v0.0.1).
+
+1. Extract the entire release archive to a folder.
+2. Run `install.cmd` to install, or use the portable binary directly with `jump.exe mcp` in your MCP client configuration.
+
+The prebuilt release does not require Rust, Cargo, or Visual Studio Build Tools. Building from source is only for development or unsupported configurations.
+
+### Build from source
+
 You need an interactive Windows session, stable Rust with the MSVC toolchain, and Visual Studio Build Tools with C++ support.
 
 ```powershell
