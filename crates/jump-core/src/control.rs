@@ -33,7 +33,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, HWND,
+    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     WPARAM,
 };
@@ -51,12 +51,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RMENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow,
     GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
     LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, TranslateMessage,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 use windows::core::PCWSTR;
 
@@ -532,38 +532,11 @@ fn is_mouse_button_message(msg: u32) -> bool {
     )
 }
 
-/// JUMP's decorative overlay and its native safety control panel are excluded from takeover
-/// pauses so clicking Pause / Continue / Emergency / Reactivate does not re-trigger a physical
-/// takeover on the same click.
-fn is_jump_ui_class_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("JumpOverlayWindow") || name.eq_ignore_ascii_case("JumpControlWindow")
-}
-
-fn is_jump_ui_window(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() {
-        return false;
-    }
-    unsafe {
-        let root = GetAncestor(hwnd, GA_ROOT);
-        let target = if root.0.is_null() { hwnd } else { root };
-        let mut buffer = [0u16; 64];
-        let len = GetClassNameW(target, &mut buffer);
-        if len <= 0 {
-            return false;
-        }
-        let name = String::from_utf16_lossy(&buffer[..len as usize]);
-        is_jump_ui_class_name(&name)
-    }
-}
-
+/// Clicks on JUMP's own visible control buttons (Pause / Continue / Emergency stop /
+/// Reactivate manually, drawn in the activity overlay panel) are excluded from takeover pauses
+/// so pressing a button does not re-trigger a physical-takeover pause on the same click.
 fn overlay_blocks_click(point: POINT) -> bool {
-    unsafe {
-        let under = WindowFromPoint(point);
-        if is_jump_ui_window(under) {
-            return true;
-        }
-        is_jump_ui_window(GetForegroundWindow())
-    }
+    crate::overlay::hit_test_control(point.x, point.y)
 }
 
 fn foreground_window_id() -> isize {
@@ -1934,13 +1907,7 @@ mod tests {
     }
 
     #[test]
-    fn jump_overlay_and_control_panel_clicks_are_excluded() {
-        assert!(is_jump_ui_class_name("JumpOverlayWindow"));
-        assert!(is_jump_ui_class_name("JumpControlWindow"));
-        assert!(is_jump_ui_class_name("jumpcontrolwindow"));
-        assert!(!is_jump_ui_class_name("Notepad"));
-        assert!(!is_jump_ui_class_name(""));
-
+    fn mouse_button_messages_are_classified() {
         assert!(is_mouse_button_message(WM_LBUTTONDOWN));
         assert!(is_mouse_button_message(WM_LBUTTONUP));
         assert!(is_mouse_button_message(WM_RBUTTONDOWN));

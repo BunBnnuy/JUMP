@@ -482,7 +482,7 @@ impl JumpServer {
                 ));
             }
         };
-        // Refreshes the source label used by the overlay/control panel when it starts
+        // Refreshes the source label used by the activity overlay when it starts
         // (works with any protocol version, even if notifications/initialized does not arrive).
         // This only stores a label; it does not create windows, hooks, or threads.
         apply_source_from_client_info(context.client_info());
@@ -767,12 +767,13 @@ async fn main() -> anyhow::Result<()> {
 
 async fn cmd_mcp() -> anyhow::Result<()> {
     // Desktop state initializes lazily: startup, handshake, tools/list, help, invalid
-    // input, policy-denied scripts, and pure scripts create no overlay/control windows,
-    // no input hooks, no captures, and no app-cache prewarm. On the first policy-permitted
-    // desktop operation, CodeMode acquires the control batch and calls
-    // `overlay::ensure_started()` (which honors JUMP_OVERLAY for the decorative layer and
-    // always starts the native safety controls). Client metadata only updates a marked,
-    // sanitized, bounded label and never changes policy or visibility.
+    // input, policy-denied scripts, and pure scripts create no overlay windows, no input
+    // hooks, no captures, and no app-cache prewarm. On the first policy-permitted desktop
+    // operation, CodeMode acquires the control batch and calls `overlay::ensure_started()`;
+    // the overlay stays hidden while idle and shows its integrated Pause / Continue /
+    // Emergency stop / Reactivate buttons only while a batch is active or a pause/emergency
+    // latch needs action. Client metadata only updates a marked, sanitized, bounded label
+    // and never changes policy or visibility.
     let server = JumpServer::new()?;
     let service = server
         .serve(rmcp::transport::io::stdio())

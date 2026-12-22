@@ -1,20 +1,20 @@
 //! Visual overlay for JUMP: indicates on screen that an AI is controlling the PC.
 //!
 //! - Blue border around all monitors.
-//! - Label “<Source app> is controlling your PC (reported by client, not verified)”.
+//! - Label "<Source app> is controlling your PC (reported by client, not verified)".
 //! - Compact panel with the last 3 actions (on the primary monitor), with input values redacted.
 //! - Sky-blue cursor + ripples when sending clicks.
-//! - Persistent native Windows control panel (Pause, Continue, Emergency stop, Reactivate manually)
-//!   showing shared control status, elevation, the effective JUMP_PROFILE, and client identity.
-//!   The control panel is independent of the activity overlay and cannot be hidden by
-//!   `JUMP_OVERLAY=0` or `overlay::disable()`.
+//! - Pause / Continue / Emergency stop / Reactivate manually buttons drawn in that same panel,
+//!   visible only while a batch is active or while a pause/emergency latch needs user action.
+//!   When paused or in emergency stop the overlay stays visible (even if `JUMP_OVERLAY=0` or the
+//!   activity grace period expired) so the user can always resume or reactivate manually.
 //!
-//! Implementation: the decorative layer is a layered window (`WS_EX_LAYERED | WS_EX_TRANSPARENT |
-//! WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) covering the virtual desktop, drawn in
-//! software with `tiny-skia` + `ab_glyph` and presented with `UpdateLayeredWindow`. It is excluded
-//! from captures (`WDA_EXCLUDEFROMCAPTURE`) so the screenshots the model sees do not include the
-//! overlay. The control panel is a separate native topmost tool window with real Win32 buttons,
-//! owned by its own thread, also excluded from captures (`WDA_EXCLUDEFROMCAPTURE`).
+//! Implementation: the layer is a layered window (`WS_EX_LAYERED | WS_EX_NOACTIVATE |
+//! WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) covering the virtual desktop, drawn in software with
+//! `tiny-skia` + `ab_glyph` and presented with `UpdateLayeredWindow`. It is excluded from captures
+//! (`WDA_EXCLUDEFROMCAPTURE`) so the screenshots the model sees do not include the overlay.
+//! `WM_NCHITTEST` passes mouse input through everywhere except the visible control buttons, which
+//! are handled without activating the overlay window.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -29,31 +29,22 @@ use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
-use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, COLOR_BTNFACE,
-    CreateCompatibleDC, CreateDIBSection, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    GetDC, GetStockObject, GetSysColorBrush, HDC, HGDIOBJ, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
-};
-use windows::Win32::Security::{
-    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HDC,
+    HGDIOBJ, ReleaseDC, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, HMENU, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassExW, SC_CLOSE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetWindowDisplayAffinity, SetWindowPos,
-    SetWindowTextW, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_MOUSEACTIVATE,
-    WM_SETFONT, WM_SYSCOMMAND, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
+    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, PM_REMOVE,
+    PeekMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -89,22 +80,54 @@ enum Cmd {
 }
 
 struct OverlayGlobal {
-    /// Whether the decorative activity overlay is allowed (JUMP_OVERLAY). Safety controls ignore it.
+    /// Whether the activity overlay is allowed (JUMP_OVERLAY). While paused or in emergency stop
+    /// the overlay is still shown so the user can click Continue / Reactivate manually.
     enabled: AtomicBool,
     source: Mutex<String>,
     tx: Mutex<Option<Sender<Cmd>>>,
-    controls_started: AtomicBool,
     runtime_started: AtomicBool,
 }
 
 static OVERLAY: OnceLock<OverlayGlobal> = OnceLock::new();
+
+/// HWND of the overlay window (as isize, 0 when not created) so synthetic clicks can force
+/// click-through immediately before injecting input.
+static OVERLAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Last synthetic (JUMP-injected) cursor position and time; hovering there must NOT arm the
+/// overlay buttons, so JUMP's own clicks always pass through to the target application.
+static SYNTHETIC_CURSOR: OnceLock<Mutex<Option<((i32, i32), Instant)>>> = OnceLock::new();
+
+fn synthetic_cursor_slot() -> &'static Mutex<Option<((i32, i32), Instant)>> {
+    SYNTHETIC_CURSOR.get_or_init(|| Mutex::new(None))
+}
+
+fn synthetic_cursor_recent(pos: (i32, i32)) -> bool {
+    match *lock(synthetic_cursor_slot()) {
+        Some((p, t)) if p == pos && t.elapsed() < Duration::from_millis(800) => true,
+        _ => false,
+    }
+}
+
+fn force_overlay_click_through_now() {
+    let raw = OVERLAY_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_TRANSPARENT.0 as isize;
+        if ex & flag == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | flag);
+        }
+    }
+}
 
 fn global() -> &'static OverlayGlobal {
     OVERLAY.get_or_init(|| OverlayGlobal {
         enabled: AtomicBool::new(false),
         source: Mutex::new("JUMP".to_string()),
         tx: Mutex::new(None),
-        controls_started: AtomicBool::new(false),
         runtime_started: AtomicBool::new(false),
     })
 }
@@ -160,18 +183,18 @@ fn env_disables_overlay() -> bool {
     )
 }
 
-/// Enables the activity overlay indicating the source application (e.g. "OpenCode") and starts
-/// the safety control panel. `JUMP_OVERLAY=0` hides only the decorative activity overlay; native
-/// Pause / Continue / Emergency stop / Reactivate manually controls are always started.
+/// Enables the activity overlay indicating the source application (e.g. "OpenCode"), including
+/// the integrated Pause / Continue / Emergency stop / Reactivate manually controls.
+/// `JUMP_OVERLAY=0` hides the idle/running overlay; a paused or emergency-stopped control state
+/// still shows the overlay so the user can resume or reactivate manually.
 pub fn enable(source: &str) {
     let g = global();
     *lock(&g.source) = friendly_source_name(source);
     start_runtime();
 }
 
-/// Starts the decorative overlay (unless disabled by `JUMP_OVERLAY`) and the native safety
-/// control panel lazily on first use, preserving the current source label and without spawning
-/// any desktop threads if they were never started. Safe to call repeatedly.
+/// Starts the overlay thread lazily on first desktop use, preserving the current source label and
+/// without spawning any desktop threads if they were never started. Safe to call repeatedly.
 pub fn ensure_started() {
     let g = global();
     if g.runtime_started
@@ -191,15 +214,16 @@ fn start_runtime_inner() {
     let overlay_off = env_disables_overlay();
     let g = global();
     g.enabled.store(!overlay_off, Ordering::Relaxed);
-    // Safety controls are independent from the decorative overlay and ignore JUMP_OVERLAY.
-    ensure_control_thread();
-    if !overlay_off {
+    if overlay_off {
+        let _ = send_raw(Cmd::Disable);
+    } else {
         let _ = send_raw(Cmd::Enable);
     }
 }
 
-/// Hides only the decorative activity overlay (borders, labels, action log and cursor).
-/// The native safety control panel can never be hidden through this API.
+/// Hides the idle/running activity overlay (borders, labels, action log, cursor and controls).
+/// A paused or emergency-stopped control state still forces the overlay visible so the user can
+/// click Continue / Reactivate manually.
 pub fn disable() {
     let g = global();
     g.enabled.store(false, Ordering::Relaxed);
@@ -227,10 +251,9 @@ pub fn set_source(source: &str) {
         *cur = name.clone();
     }
     let started = lock(&g.tx).is_some();
-    if started && g.enabled.load(Ordering::Relaxed) {
+    if started {
         let _ = send_existing(Cmd::Source(name));
     }
-    // The control panel thread polls the shared source and updates its own label.
 }
 
 fn send(cmd: Cmd) -> bool {
@@ -297,6 +320,12 @@ pub fn record_action(text: impl Into<String>) {
 
 /// Shows the sky-blue cursor in physical screen coordinates; `pulse` draws a ripple (clicks).
 pub fn show_cursor(x: i32, y: i32, pulse: bool) {
+    if pulse {
+        // This is a JUMP-injected click: record its position and make the overlay click-through
+        // synchronously so the click can never press JUMP's own Pause/Emergency buttons.
+        *lock(synthetic_cursor_slot()) = Some(((x, y), Instant::now()));
+        force_overlay_click_through_now();
+    }
     let _ = send(Cmd::Cursor { x, y, pulse });
 }
 
@@ -382,6 +411,10 @@ struct OverlayState {
     /// If Some, the blue outline and label are drawn only around this region.
     focus: Option<FocusRect>,
     last_topmost: Instant,
+    /// Last classified shared control state (drives button states and forced visibility).
+    control_class: ControlStatusClass,
+    /// Whether the integrated control buttons were visible on the last render.
+    controls_visible: bool,
 }
 
 impl OverlayState {
@@ -410,7 +443,45 @@ impl OverlayState {
             ripples: Vec::new(),
             focus: None,
             last_topmost: Instant::now(),
+            control_class: ControlStatusClass::Unknown,
+            controls_visible: false,
         })
+    }
+
+    /// Enables mouse hit-testing on the overlay only while the cursor is over a visible control
+    /// button; everywhere else WS_EX_TRANSPARENT makes the overlay fully click-through across
+    /// processes. Re-evaluated on every loop tick (and quickly while controls are visible).
+    /// Cursor positions from JUMP's own injected clicks never arm the buttons.
+    fn update_cursor_hit(&mut self) {
+        let pos = if self.shown && self.controls_visible {
+            crate::capture::cursor_pos().ok()
+        } else {
+            None
+        };
+        let over_button = pos.map(|(x, y)| hit_test_control(x, y)).unwrap_or(false);
+        let synthetic = pos.map(synthetic_cursor_recent).unwrap_or(false);
+        let should_be_click_through = !(over_button && !synthetic);
+        self.win.set_click_through(should_be_click_through);
+    }
+
+    /// Re-reads the shared control state so pause/emergency latches (even from another process or
+    /// from the physical takeover hook) are reflected on screen and keep the overlay visible.
+    fn refresh_control_state(&mut self) {
+        let raw = crate::control::status();
+        let cancelled = crate::control::cancelled();
+        let class = classify_status(&raw, cancelled);
+        if class != self.control_class {
+            self.control_class = class;
+            self.dirty = true;
+        }
+    }
+
+    fn show_controls(&self) -> bool {
+        self.busy > 0
+            || matches!(
+                self.control_class,
+                ControlStatusClass::Paused | ControlStatusClass::Emergency
+            )
     }
 
     fn touch(&mut self, now: Instant) {
@@ -505,6 +576,8 @@ impl OverlayState {
                 self.cursor = None;
                 self.ripples.clear();
                 self.focus = None;
+                clear_hit_state();
+                self.controls_visible = false;
                 self.dirty = true;
             }
         }
@@ -513,13 +586,16 @@ impl OverlayState {
     fn run(mut self, rx: Receiver<Cmd>) {
         loop {
             let now = Instant::now();
+            self.refresh_control_state();
             let visible = self.visible(now);
             let wait = if self.shown && self.animating(now) {
                 Duration::from_millis(OVERLAY_TICK_MS)
+            } else if self.shown && self.controls_visible {
+                Duration::from_millis(30)
             } else if self.shown || visible {
                 Duration::from_millis(60)
             } else {
-                Duration::from_millis(400)
+                Duration::from_millis(200)
             };
 
             match rx.recv_timeout(wait) {
@@ -531,13 +607,23 @@ impl OverlayState {
                 self.handle(cmd, now);
             }
 
+            self.refresh_control_state();
             self.prune_animation(Instant::now());
             self.sync_visibility(Instant::now());
             pump_messages();
+            self.update_cursor_hit();
         }
     }
 
     fn visible(&self, now: Instant) -> bool {
+        // A paused / emergency-stopped state always shows the overlay (even with JUMP_OVERLAY=0
+        // or after the activity grace period) so Continue / Reactivate manually stay reachable.
+        if matches!(
+            self.control_class,
+            ControlStatusClass::Paused | ControlStatusClass::Emergency
+        ) {
+            return true;
+        }
         !self.disabled && (self.busy > 0 || now < self.lease_until)
     }
 
@@ -588,13 +674,16 @@ impl OverlayState {
             }
         } else if self.shown {
             self.win.hide();
+            clear_hit_state();
+            self.controls_visible = false;
             self.shown = false;
             self.dirty = true;
         }
     }
 
     fn render(&mut self, now: Instant) {
-        render_overlay(
+        let show_controls = self.show_controls();
+        let buttons = render_overlay(
             &mut self.pix,
             &self.win,
             &self.fonts,
@@ -604,7 +693,11 @@ impl OverlayState {
             self.cursor,
             &self.ripples,
             now,
+            show_controls,
+            self.control_class,
         );
+        update_hit_state(self.win.origin, show_controls, &buttons);
+        self.controls_visible = show_controls;
         self.win.present(&self.pix);
     }
 }
@@ -613,13 +706,137 @@ impl OverlayState {
 // Ventana Win32 layered
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Integrated control buttons: hit-testing from the overlay window procedure
+// ---------------------------------------------------------------------------
+
+/// Button rectangle in overlay-pixmap coordinates (relative to the virtual desktop origin).
+#[derive(Clone, Copy, Debug)]
+struct ControlButtonHit {
+    id: u32,
+    enabled: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+struct HitState {
+    origin: (i32, i32),
+    visible: bool,
+    buttons: Vec<ControlButtonHit>,
+}
+
+static HIT_STATE: OnceLock<Mutex<HitState>> = OnceLock::new();
+
+fn hit_state() -> &'static Mutex<HitState> {
+    HIT_STATE.get_or_init(|| {
+        Mutex::new(HitState {
+            origin: (0, 0),
+            visible: false,
+            buttons: Vec::new(),
+        })
+    })
+}
+
+fn update_hit_state(origin: (i32, i32), visible: bool, buttons: &[ControlButtonHit]) {
+    let mut st = lock(hit_state());
+    st.origin = origin;
+    st.visible = visible && !buttons.is_empty();
+    st.buttons.clear();
+    if st.visible {
+        st.buttons.extend_from_slice(buttons);
+    }
+}
+
+fn clear_hit_state() {
+    let mut st = lock(hit_state());
+    st.visible = false;
+    st.buttons.clear();
+}
+
+/// True when the physical screen point lies over a visible JUMP control button. Used by both
+/// `WM_NCHITTEST` (clickable area) and the control hooks (clicks on JUMP's own buttons must not
+/// latch a physical-takeover pause).
+pub fn hit_test_control(x: i32, y: i32) -> bool {
+    let st = lock(hit_state());
+    if !st.visible {
+        return false;
+    }
+    let lx = x - st.origin.0;
+    let ly = y - st.origin.1;
+    st.buttons.iter().any(|b| {
+        (lx as f32) >= b.x
+            && (lx as f32) < b.x + b.w
+            && (ly as f32) >= b.y
+            && (ly as f32) < b.y + b.h
+    })
+}
+
+fn button_at_screen(x: i32, y: i32) -> Option<ControlButtonHit> {
+    let st = lock(hit_state());
+    if !st.visible {
+        return None;
+    }
+    let lx = x - st.origin.0;
+    let ly = y - st.origin.1;
+    st.buttons
+        .iter()
+        .find(|b| {
+            (lx as f32) >= b.x
+                && (lx as f32) < b.x + b.w
+                && (ly as f32) >= b.y
+                && (ly as f32) < b.y + b.h
+        })
+        .copied()
+}
+
+fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+fn apply_control_click(id: u32) {
+    match id {
+        BTN_PAUSE_ID => crate::control::pause(),
+        BTN_CONTINUE_ID => crate::control::resume(),
+        BTN_EMERGENCY_ID => crate::control::emergency(),
+        BTN_REARM_ID => crate::control::rearm(),
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn overlay_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    match msg {
+        // Only the visible control buttons are clickable; every other pixel (outline, pill,
+        // action log, cursor ripples, transparent background) passes mouse input through.
+        WM_NCHITTEST => {
+            let (x, y) = lparam_xy(lparam);
+            if hit_test_control(x, y) {
+                LRESULT(1) // HTCLIENT
+            } else {
+                LRESULT(-1) // HTTRANSPARENT
+            }
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lparam);
+            if let Some(btn) = button_at_screen(x, y) {
+                if btn.enabled {
+                    apply_control_click(btn.id);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => LRESULT(0),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
 fn pump_messages() {
@@ -668,7 +885,7 @@ fn create_overlay_win() -> Option<OverlayWin> {
             cbWndExtra: 0,
             hInstance: hinst,
             hIcon: Default::default(),
-            hCursor: Default::default(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: Default::default(),
             lpszMenuName: PCWSTR::null(),
             lpszClassName: w!("JumpOverlayWindow"),
@@ -677,8 +894,14 @@ fn create_overlay_win() -> Option<OverlayWin> {
         // If the class already exists (retry), RegisterClassExW fails and is ignored.
         let _ = RegisterClassExW(&wc);
 
-        let ex_style =
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        // Click-through by default (WS_EX_TRANSPARENT). The overlay thread clears the flag only
+        // while the cursor is over a visible control button so clicks reach those buttons; this
+        // avoids swallowing input to windows belonging to other processes/threads.
+        let ex_style = WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE
+            | WS_EX_TOPMOST;
         let hwnd = match CreateWindowExW(
             ex_style,
             w!("JumpOverlayWindow"),
@@ -696,6 +919,7 @@ fn create_overlay_win() -> Option<OverlayWin> {
             Ok(h) if !h.0.is_null() => h,
             _ => return None,
         };
+        OVERLAY_HWND.store(hwnd.0 as isize, Ordering::Release);
         // Exclude the overlay from screen captures (including those from JUMP).
         // JUMP_OVERLAY_SHOW_IN_CAPTURE=1 disables this only for visual debugging.
         let visible_in_capture = matches!(
@@ -826,6 +1050,19 @@ impl OverlayWin {
             );
         }
     }
+
+    /// Adds/removes WS_EX_TRANSPARENT so the overlay passes mouse input through to other
+    /// processes except when the cursor is over one of its visible control buttons.
+    fn set_click_through(&self, click_through: bool) {
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let flag = WS_EX_TRANSPARENT.0 as isize;
+            let new_ex = if click_through { ex | flag } else { ex & !flag };
+            if new_ex != ex {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_ex);
+            }
+        }
+    }
 }
 
 impl Drop for OverlayWin {
@@ -835,6 +1072,7 @@ impl Drop for OverlayWin {
             let _ = DeleteObject(HGDIOBJ(self.dib.0));
             let _ = DeleteDC(self.mem_dc);
             let _ = DestroyWindow(self.hwnd);
+            OVERLAY_HWND.store(0, Ordering::Release);
         }
     }
 }
@@ -843,63 +1081,12 @@ impl Drop for OverlayWin {
 // Policy, status, and redaction helpers
 // ---------------------------------------------------------------------------
 
-const CONSERVATIVE_PROFILE: &str = "observe";
 const REPORTED_CLIENT_NOTE: &str = "reported by client, not verified";
 
 fn reported_identity_label(source: &str) -> String {
     let clean = sanitize_one_line(source, 40);
     let name = if clean.is_empty() { "JUMP" } else { clean.as_str() };
     format!("{name} is controlling your PC ({REPORTED_CLIENT_NOTE})")
-}
-
-fn reported_client_line(source: &str) -> String {
-    let clean = sanitize_one_line(source, 48);
-    let name = if clean.is_empty() { "JUMP" } else { clean.as_str() };
-    format!("Client ({REPORTED_CLIENT_NOTE}): {name}")
-}
-
-/// Effective `JUMP_PROFILE` shown on screen, matching the trusted launcher policy names:
-/// `observe`, `supervised`, `autonomous`. Missing, empty, unknown, or malformed values fall back
-/// to the conservative `observe` profile so the UI never overstates permissions.
-fn effective_profile_from(raw: Option<&str>) -> String {
-    let Some(raw) = raw else {
-        return CONSERVATIVE_PROFILE.to_string();
-    };
-    let normalized = raw.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "supervised" => "supervised".to_string(),
-        "autonomous" => "autonomous".to_string(),
-        "observe" => CONSERVATIVE_PROFILE.to_string(),
-        _ => CONSERVATIVE_PROFILE.to_string(),
-    }
-}
-
-fn effective_profile() -> String {
-    let raw = std::env::var("JUMP_PROFILE").ok();
-    effective_profile_from(raw.as_deref())
-}
-
-fn elevation_text(elevated: bool) -> &'static str {
-    if elevated {
-        "Administrator (elevated)"
-    } else {
-        "Standard user (not elevated)"
-    }
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
 }
 
 fn contains_word(haystack_lower: &str, needle: &str) -> bool {
@@ -1116,137 +1303,25 @@ fn classify_status(status: &str, cancelled: bool) -> ControlStatusClass {
     ControlStatusClass::Unknown
 }
 
-fn status_display_text(status: &str, class: ControlStatusClass) -> String {
-    let clean = sanitize_one_line(status, 140);
-    let base = if clean.is_empty() {
-        "Status: (none reported)".to_string()
-    } else {
-        format!("Status: {clean}")
-    };
-    let full = match class {
+/// Short on-screen guidance shown with the control buttons when the user must act.
+fn control_guidance(class: ControlStatusClass) -> Option<&'static str> {
+    match class {
         ControlStatusClass::Emergency => {
-            format!("EMERGENCY STOP — automation suspended; click Reactivate manually. {base}")
+            Some("EMERGENCY STOP - automation suspended; click Reactivate manually.")
         }
-        ControlStatusClass::Paused => {
-            format!("PAUSED — automation blocked; click Continue to resume. {base}")
-        }
-        ControlStatusClass::Running | ControlStatusClass::Unknown => base,
-    };
-    truncate_chars(&full, 88)
+        ControlStatusClass::Paused => Some("PAUSED - automation blocked; click Continue to resume."),
+        ControlStatusClass::Running | ControlStatusClass::Unknown => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Native Windows on-screen controls
+// Integrated control buttons
 // ---------------------------------------------------------------------------
 
-const CLIENT_LABEL_ID: u32 = 101;
-const STATUS_LABEL_ID: u32 = 102;
-const META_LABEL_ID: u32 = 103;
 const BTN_PAUSE_ID: u32 = 201;
 const BTN_CONTINUE_ID: u32 = 202;
 const BTN_EMERGENCY_ID: u32 = 203;
 const BTN_REARM_ID: u32 = 204;
-
-static PENDING_CLICKS: OnceLock<Mutex<VecDeque<u32>>> = OnceLock::new();
-
-fn pending_clicks() -> &'static Mutex<VecDeque<u32>> {
-    PENDING_CLICKS.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn ensure_control_thread() {
-    let g = global();
-    if g.controls_started
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    let spawned = thread::Builder::new()
-        .name("jump-controls".to_string())
-        .spawn(control_thread_main);
-    if spawned.is_err() {
-        g.controls_started.store(false, Ordering::Release);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ControlLayout {
-    width: i32,
-    height: i32,
-    pad: i32,
-    label_x: i32,
-    label_w: i32,
-    label_h: i32,
-    client_y: i32,
-    status_y: i32,
-    meta_y: i32,
-    buttons_y: i32,
-    button_h: i32,
-    button_x: [i32; 4],
-    button_w: [i32; 4],
-}
-
-fn control_layout(scale: f32) -> ControlLayout {
-    let s = if scale.is_finite() {
-        scale.clamp(1.0, 2.5)
-    } else {
-        1.0
-    };
-    let px = |v: f32| -> i32 { (v * s).round() as i32 };
-    let width = px(600.0).max(1);
-    let pad = px(12.0);
-    let label_x = pad;
-    let label_w = (width - pad * 2).max(1);
-    let label_h = px(20.0);
-    let client_y = pad;
-    let status_y = client_y + label_h;
-    let meta_y = status_y + label_h;
-    let buttons_y = meta_y + label_h + px(8.0);
-    let button_h = px(36.0);
-    let height = buttons_y + button_h + pad;
-    let gap = px(8.0);
-    let widths = [px(96.0), px(96.0), px(148.0), px(200.0)];
-    let total_buttons = widths[0] + widths[1] + widths[2] + widths[3] + gap * 3;
-    let mut x = pad + ((label_w - total_buttons).max(0) / 2);
-    let mut button_x = [0i32; 4];
-    let mut button_w = [0i32; 4];
-    for i in 0..4 {
-        button_x[i] = x;
-        button_w[i] = widths[i].max(1);
-        x += button_w[i] + gap;
-    }
-    ControlLayout {
-        width,
-        height,
-        pad,
-        label_x,
-        label_w,
-        label_h,
-        client_y,
-        status_y,
-        meta_y,
-        buttons_y,
-        button_h,
-        button_x,
-        button_w,
-    }
-}
-
-fn panel_position(
-    work_x: i32,
-    work_y: i32,
-    work_w: i32,
-    work_h: i32,
-    panel_w: i32,
-    panel_h: i32,
-    margin: i32,
-) -> (i32, i32) {
-    let max_x = work_x + work_w - panel_w - margin;
-    let max_y = work_y + work_h - panel_h - margin;
-    let x = max_x.max(work_x + margin);
-    let y = max_y.max(work_y + margin);
-    (x, y)
-}
 
 fn control_button_states(class: ControlStatusClass) -> [bool; 4] {
     match class {
@@ -1254,460 +1329,6 @@ fn control_button_states(class: ControlStatusClass) -> [bool; 4] {
         ControlStatusClass::Paused => [false, true, true, false],
         ControlStatusClass::Emergency => [false, false, true, true],
         ControlStatusClass::Unknown => [true, true, true, true],
-    }
-}
-
-unsafe extern "system" fn control_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as u32;
-            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if code == BN_CLICKED
-                && (BTN_PAUSE_ID..=BTN_REARM_ID).contains(&id)
-            {
-                lock(pending_clicks()).push_back(id);
-            }
-            LRESULT(0)
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_CLOSE => LRESULT(0),
-        WM_SYSCOMMAND => {
-            if (wparam.0 as u32 & 0xFFF0) == SC_CLOSE {
-                LRESULT(0)
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
-        }
-        WM_CTLCOLORSTATIC => {
-            let hdc = HDC(wparam.0 as *mut c_void);
-            unsafe {
-                let _ = SetBkMode(hdc, TRANSPARENT);
-                let _ = SetTextColor(hdc, COLORREF(0x0020_2020));
-            }
-            let brush = unsafe { GetSysColorBrush(COLOR_BTNFACE) };
-            LRESULT(brush.0 as isize)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-fn create_control_child(
-    parent: HWND,
-    class: PCWSTR,
-    text: PCWSTR,
-    style: WINDOW_STYLE,
-    id: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    hinst: HINSTANCE,
-    font: HGDIOBJ,
-) -> Option<HWND> {
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            class,
-            text,
-            style,
-            x,
-            y,
-            w,
-            h,
-            Some(parent),
-            Some(HMENU(id as usize as *mut c_void)),
-            Some(hinst),
-            None,
-        )
-    }
-    .ok()?;
-    if hwnd.0.is_null() {
-        return None;
-    }
-    unsafe {
-        let _ = SendMessageW(
-            hwnd,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
-    }
-    Some(hwnd)
-}
-
-fn wide_null(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-unsafe fn set_label_text(hwnd: HWND, cache: &mut Option<String>, text: &str) {
-    if cache.as_deref() == Some(text) {
-        return;
-    }
-    let wide = wide_null(text);
-    unsafe {
-        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
-    }
-    *cache = Some(text.to_string());
-}
-
-fn is_process_elevated() -> bool {
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut ret_len = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut c_void),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut ret_len,
-        )
-        .is_ok();
-        let _ = CloseHandle(token);
-        ok && elevation.TokenIsElevated != 0
-    }
-}
-
-struct ControlPanel {
-    hwnd: HWND,
-    client_label: HWND,
-    status_label: HWND,
-    meta_label: HWND,
-    buttons: [HWND; 4],
-    cached_client: Option<String>,
-    cached_status: Option<String>,
-    cached_meta: Option<String>,
-    cached_enabled: [Option<bool>; 4],
-    elevated: bool,
-    last_topmost: Instant,
-}
-
-impl ControlPanel {
-    fn create() -> Option<Self> {
-        ensure_dpi_awareness();
-        let monitors = display::list_monitors().unwrap_or_default();
-        let (work, scale) = match display::primary_monitor(&monitors) {
-            Some(monitor) => (
-                monitor.work,
-                (monitor.scale as f32).clamp(1.0, 2.5),
-            ),
-            None => (display::virtual_screen(), 1.0f32),
-        };
-        let layout = control_layout(scale);
-        let margin = (12.0 * scale).round() as i32;
-        let (x, y) = panel_position(
-            work.x,
-            work.y,
-            work.width,
-            work.height,
-            layout.width,
-            layout.height,
-            margin,
-        );
-
-        unsafe {
-            let module = GetModuleHandleW(None).ok()?;
-            let hinst = HINSTANCE(module.0);
-            let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-            let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                style: Default::default(),
-                lpfnWndProc: Some(control_wndproc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hinst,
-                hIcon: Default::default(),
-                hCursor: cursor,
-                hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
-                lpszMenuName: PCWSTR::null(),
-                lpszClassName: w!("JumpControlWindow"),
-                hIconSm: Default::default(),
-            };
-            let _ = RegisterClassExW(&wc);
-
-            let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-            let hwnd = match CreateWindowExW(
-                ex_style,
-                w!("JumpControlWindow"),
-                w!("JUMP controls"),
-                WS_POPUP | WS_BORDER,
-                x,
-                y,
-                layout.width,
-                layout.height,
-                None,
-                None,
-                Some(hinst),
-                None,
-            ) {
-                Ok(hwnd) if !hwnd.0.is_null() => hwnd,
-                _ => return None,
-            };
-
-            // The safety controls must never leak into DXGI/GDI screenshot captures.
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            let label_style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0);
-            let push_style =
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32);
-            let emergency_style =
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_DEFPUSHBUTTON as u32);
-
-            let children = (|| -> Option<(HWND, HWND, HWND, [HWND; 4])> {
-                let client_label = create_control_child(
-                    hwnd,
-                    w!("STATIC"),
-                    w!(""),
-                    label_style,
-                    CLIENT_LABEL_ID,
-                    layout.label_x,
-                    layout.client_y,
-                    layout.label_w,
-                    layout.label_h,
-                    hinst,
-                    font,
-                )?;
-                let status_label = create_control_child(
-                    hwnd,
-                    w!("STATIC"),
-                    w!(""),
-                    label_style,
-                    STATUS_LABEL_ID,
-                    layout.label_x,
-                    layout.status_y,
-                    layout.label_w,
-                    layout.label_h,
-                    hinst,
-                    font,
-                )?;
-                let meta_label = create_control_child(
-                    hwnd,
-                    w!("STATIC"),
-                    w!(""),
-                    label_style,
-                    META_LABEL_ID,
-                    layout.label_x,
-                    layout.meta_y,
-                    layout.label_w,
-                    layout.label_h,
-                    hinst,
-                    font,
-                )?;
-                let buttons = [
-                    create_control_child(
-                        hwnd,
-                        w!("BUTTON"),
-                        w!("Pause"),
-                        push_style,
-                        BTN_PAUSE_ID,
-                        layout.button_x[0],
-                        layout.buttons_y,
-                        layout.button_w[0],
-                        layout.button_h,
-                        hinst,
-                        font,
-                    )?,
-                    create_control_child(
-                        hwnd,
-                        w!("BUTTON"),
-                        w!("Continue"),
-                        push_style,
-                        BTN_CONTINUE_ID,
-                        layout.button_x[1],
-                        layout.buttons_y,
-                        layout.button_w[1],
-                        layout.button_h,
-                        hinst,
-                        font,
-                    )?,
-                    create_control_child(
-                        hwnd,
-                        w!("BUTTON"),
-                        w!("Emergency stop"),
-                        emergency_style,
-                        BTN_EMERGENCY_ID,
-                        layout.button_x[2],
-                        layout.buttons_y,
-                        layout.button_w[2],
-                        layout.button_h,
-                        hinst,
-                        font,
-                    )?,
-                    create_control_child(
-                        hwnd,
-                        w!("BUTTON"),
-                        w!("Reactivate manually"),
-                        push_style,
-                        BTN_REARM_ID,
-                        layout.button_x[3],
-                        layout.buttons_y,
-                        layout.button_w[3],
-                        layout.button_h,
-                        hinst,
-                        font,
-                    )?,
-                ];
-                Some((client_label, status_label, meta_label, buttons))
-            })();
-
-            let Some((client_label, status_label, meta_label, buttons)) = children else {
-                let _ = DestroyWindow(hwnd);
-                return None;
-            };
-
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-
-            let mut panel = Self {
-                hwnd,
-                client_label,
-                status_label,
-                meta_label,
-                buttons,
-                cached_client: None,
-                cached_status: None,
-                cached_meta: None,
-                cached_enabled: [None; 4],
-                elevated: is_process_elevated(),
-                last_topmost: Instant::now(),
-            };
-            panel.refresh();
-            Some(panel)
-        }
-    }
-
-    fn refresh(&mut self) {
-        let source = lock(&global().source).clone();
-        let status_raw = crate::control::status();
-        let cancelled = crate::control::cancelled();
-        let class = classify_status(&status_raw, cancelled);
-
-        let client_text = truncate_chars(&reported_client_line(&source), 86);
-        let status_text = status_display_text(&status_raw, class);
-        let meta_text = truncate_chars(
-            &format!(
-                "Elevation: {}   |   Profile (JUMP_PROFILE): {}",
-                elevation_text(self.elevated),
-                effective_profile()
-            ),
-            86,
-        );
-
-        unsafe {
-            set_label_text(self.client_label, &mut self.cached_client, &client_text);
-            set_label_text(self.status_label, &mut self.cached_status, &status_text);
-            set_label_text(self.meta_label, &mut self.cached_meta, &meta_text);
-        }
-
-        let states = control_button_states(class);
-        for (i, state) in states.into_iter().enumerate() {
-            if self.cached_enabled[i] != Some(state) {
-                unsafe {
-                    let _ = EnableWindow(self.buttons[i], state);
-                }
-                self.cached_enabled[i] = Some(state);
-            }
-        }
-
-        let now = Instant::now();
-        if now.saturating_duration_since(self.last_topmost) >= Duration::from_millis(1000) {
-            self.assert_topmost();
-            self.last_topmost = now;
-        }
-    }
-
-    fn assert_topmost(&self) {
-        unsafe {
-            let _ = SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE);
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
-    }
-}
-
-impl Drop for ControlPanel {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-        }
-    }
-}
-
-fn apply_control_click(id: u32) {
-    match id {
-        BTN_PAUSE_ID => crate::control::pause(),
-        BTN_CONTINUE_ID => crate::control::resume(),
-        BTN_EMERGENCY_ID => crate::control::emergency(),
-        BTN_REARM_ID => crate::control::rearm(),
-        _ => {}
-    }
-}
-
-fn control_thread_main() {
-    let mut panel: Option<ControlPanel> = None;
-    let mut last_poll = Instant::now();
-    let mut force_poll = true;
-    loop {
-        pump_messages();
-        let clicks: Vec<u32> = {
-            let mut queued = lock(pending_clicks());
-            queued.drain(..).collect()
-        };
-        if !clicks.is_empty() {
-            if clicks.contains(&BTN_EMERGENCY_ID) {
-                // Emergency stop always wins over any other click in the same batch.
-                crate::control::emergency();
-            } else {
-                for id in clicks {
-                    apply_control_click(id);
-                }
-            }
-            force_poll = true;
-        }
-
-        if panel.is_none() {
-            panel = ControlPanel::create();
-            if panel.is_none() {
-                thread::sleep(Duration::from_millis(500));
-                continue;
-            }
-            force_poll = true;
-        }
-
-        let now = Instant::now();
-        if force_poll || now.saturating_duration_since(last_poll) >= Duration::from_millis(80) {
-            if let Some(panel) = panel.as_mut() {
-                panel.refresh();
-            }
-            last_poll = now;
-            force_poll = false;
-        }
-        pump_messages();
-        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -2087,12 +1708,80 @@ fn draw_pill(
     }
 }
 
-fn log_panel_height(actions: &VecDeque<LogEntry>, s: f32) -> f32 {
+const BUTTON_LABELS: [&str; 4] = ["Pause", "Continue", "Emergency stop", "Reactivate manually"];
+const BUTTON_IDS: [u32; 4] = [BTN_PAUSE_ID, BTN_CONTINUE_ID, BTN_EMERGENCY_ID, BTN_REARM_ID];
+
+struct ControlMetrics {
+    widths: [f32; 4],
+    row_w: f32,
+    gap: f32,
+    font_size: f32,
+    button_h: f32,
+}
+
+fn control_metrics(font: Option<&FontArc>, s: f32) -> ControlMetrics {
+    let font_size = 11.5 * s;
+    let pad_x = 11.0 * s;
+    let gap = 7.0 * s;
+    let button_h = 28.0 * s;
+    let mut widths = [0.0f32; 4];
+    for i in 0..4 {
+        let tw = font
+            .map(|f| text_width(f, font_size, BUTTON_LABELS[i]))
+            .unwrap_or(BUTTON_LABELS[i].len() as f32 * 6.4 * s);
+        widths[i] = (tw + pad_x * 2.0).max(62.0 * s).ceil();
+    }
+    let row_w = widths.iter().sum::<f32>() + gap * 3.0;
+    ControlMetrics {
+        widths,
+        row_w,
+        gap,
+        font_size,
+        button_h,
+    }
+}
+
+struct PanelGeometry {
+    metrics: ControlMetrics,
+    panel_w: f32,
+    panel_h: f32,
+    guidance: Option<&'static str>,
+}
+
+fn panel_geometry(
+    font: Option<&FontArc>,
+    actions_len: usize,
+    s: f32,
+    show_controls: bool,
+    class: ControlStatusClass,
+) -> PanelGeometry {
     let pad = 14.0 * s;
     let title_h = 15.0 * s;
     let row_h = 21.5 * s;
-    let rows = actions.len().max(1) as f32;
-    pad + title_h + 4.0 * s + rows * row_h + pad - 5.0 * s
+    let rows = actions_len.max(1) as f32;
+    let base_h = pad + title_h + 4.0 * s + rows * row_h + pad - 5.0 * s;
+    let metrics = control_metrics(font, s);
+    let guidance = if show_controls {
+        control_guidance(class)
+    } else {
+        None
+    };
+    let controls_h = if show_controls {
+        8.0 * s + if guidance.is_some() { 18.0 * s } else { 0.0 } + metrics.button_h
+    } else {
+        0.0
+    };
+    let panel_w = if show_controls {
+        (460.0 * s).max(metrics.row_w + pad * 2.0)
+    } else {
+        460.0 * s
+    };
+    PanelGeometry {
+        metrics,
+        panel_w,
+        panel_h: base_h + controls_h,
+        guidance,
+    }
 }
 
 fn render_overlay(
@@ -2105,8 +1794,11 @@ fn render_overlay(
     cursor: Option<CursorState>,
     ripples: &[Ripple],
     now: Instant,
-) {
+    show_controls: bool,
+    control_class: ControlStatusClass,
+) -> Vec<ControlButtonHit> {
     pix.fill(Color::TRANSPARENT);
+    let mut buttons: Vec<ControlButtonHit> = Vec::new();
 
     let bold = fonts.bold.as_ref().or(fonts.regular.as_ref());
     let regular = fonts.regular.as_ref().or(fonts.bold.as_ref());
@@ -2143,8 +1835,9 @@ fn render_overlay(
         }
     }
 
-    // --- Recent actions panel: primary monitor top-center; if the area of interest
-    // would cover it, it moves to bottom-center. ---
+    // --- Recent actions panel (+ integrated control buttons only when actionable):
+    // primary monitor top-center; if the area of interest would cover it, it moves to
+    // bottom-center. ---
     if let Some(pm) = win
         .monitors
         .iter()
@@ -2153,8 +1846,9 @@ fn render_overlay(
     {
         let s = pm.scale;
         let (_, pill_h, ..) = pill_info(bold, source, s);
-        let panel_h = log_panel_height(actions, s);
-        let panel_w = 460.0 * s;
+        let geom = panel_geometry(bold, actions.len(), s, show_controls, control_class);
+        let panel_w = geom.panel_w;
+        let panel_h = geom.panel_h;
         let panel_x = pm.x as f32 + (pm.w as f32 - panel_w) / 2.0;
         let top_y = pm.y as f32 + 14.0 * s + pill_h + 9.0 * s;
         let would_overlap = focus
@@ -2170,7 +1864,18 @@ fn render_overlay(
         } else {
             top_y
         };
-        draw_log_panel(pix, bold, regular, pm, s, log_y, actions);
+        buttons = draw_log_panel(
+            pix,
+            bold,
+            regular,
+            pm,
+            s,
+            log_y,
+            actions,
+            show_controls,
+            control_class,
+            geom,
+        );
     }
 
     // --- Click ripples ---
@@ -2216,6 +1921,8 @@ fn render_overlay(
             }
         }
     }
+
+    buttons
 }
 
 fn draw_log_panel(
@@ -2226,7 +1933,10 @@ fn draw_log_panel(
     s: f32,
     panel_y: f32,
     actions: &VecDeque<LogEntry>,
-) {
+    show_controls: bool,
+    control_class: ControlStatusClass,
+    geom: PanelGeometry,
+) -> Vec<ControlButtonHit> {
     let title = "RECENT ACTIONS";
     let title_size = 10.5 * s;
     let row_size = 12.8 * s;
@@ -2237,10 +1947,10 @@ fn draw_log_panel(
     let bullet = 3.1 * s;
     let gap = 10.0 * s;
 
-    let panel_w = 460.0 * s;
-    let rows = actions.len().max(1) as f32;
-    let panel_h = pad + title_h + 4.0 * s + rows * row_h + pad - 5.0 * s;
+    let panel_w = geom.panel_w;
+    let panel_h = geom.panel_h;
     let panel_x = m.x as f32 + (m.w as f32 - panel_w) / 2.0;
+    let mut buttons: Vec<ControlButtonHit> = Vec::new();
 
     fill_rounded(
         pix,
@@ -2296,44 +2006,127 @@ fn draw_log_panel(
                 "No actions yet",
             );
         }
-        return;
+    } else {
+        for a in actions {
+            let cy = row_y + row_h / 2.0;
+            fill_circle(
+                pix,
+                panel_x + pad + bullet,
+                cy,
+                bullet,
+                col(56, 189, 248, 255),
+            );
+            if let Some(f) = regular {
+                let time_w = text_width(f, time_size, &a.time);
+                let text_x = panel_x + pad + bullet * 2.0 + gap;
+                let max_text_w = (panel_x + panel_w - pad - time_w - 10.0 * s) - text_x;
+                let fitted = fit_text(f, row_size, &a.text, max_text_w);
+                draw_text(
+                    pix,
+                    f,
+                    row_size,
+                    text_x,
+                    text_baseline(f, row_size, cy),
+                    [226, 232, 240, 245],
+                    &fitted,
+                );
+                draw_text(
+                    pix,
+                    f,
+                    time_size,
+                    panel_x + panel_w - pad - time_w,
+                    text_baseline(f, time_size, cy),
+                    [148, 163, 184, 225],
+                    &a.time,
+                );
+            }
+            row_y += row_h;
+        }
     }
 
-    for a in actions {
-        let cy = row_y + row_h / 2.0;
-        fill_circle(
-            pix,
-            panel_x + pad + bullet,
-            cy,
-            bullet,
-            col(56, 189, 248, 255),
-        );
-        if let Some(f) = regular {
-            let time_w = text_width(f, time_size, &a.time);
-            let text_x = panel_x + pad + bullet * 2.0 + gap;
-            let max_text_w = (panel_x + panel_w - pad - time_w - 10.0 * s) - text_x;
-            let fitted = fit_text(f, row_size, &a.text, max_text_w);
-            draw_text(
-                pix,
-                f,
-                row_size,
-                text_x,
-                text_baseline(f, row_size, cy),
-                [226, 232, 240, 245],
-                &fitted,
-            );
-            draw_text(
-                pix,
-                f,
-                time_size,
-                panel_x + panel_w - pad - time_w,
-                text_baseline(f, time_size, cy),
-                [148, 163, 184, 225],
-                &a.time,
-            );
+    if show_controls {
+        let metrics = &geom.metrics;
+        let bottom_pad = pad - 5.0 * s;
+        let buttons_y = panel_y + panel_h - bottom_pad - metrics.button_h;
+        let inner_left = panel_x + pad;
+        let inner_w = panel_w - pad * 2.0;
+        if let Some(text) = geom.guidance {
+            if let Some(f) = regular {
+                let fitted = fit_text(f, metrics.font_size, text, inner_w);
+                let color = match control_class {
+                    ControlStatusClass::Emergency => [248, 113, 113, 245],
+                    ControlStatusClass::Paused => [250, 204, 21, 245],
+                    _ => [226, 232, 240, 245],
+                };
+                let baseline = buttons_y - 6.0 * s;
+                draw_text(pix, f, metrics.font_size, inner_left, baseline, color, &fitted);
+            }
         }
-        row_y += row_h;
+        let states = control_button_states(control_class);
+        let row_x = inner_left + ((inner_w - metrics.row_w) / 2.0).max(0.0);
+        let mut bx = row_x;
+        for i in 0..4 {
+            let w = metrics.widths[i];
+            let enabled = states[i];
+            let is_emergency = i == 2;
+            let (fill, border, text_color) = if !enabled {
+                (
+                    col(30, 41, 59, 110),
+                    col(100, 116, 139, 80),
+                    [148, 163, 184, 120],
+                )
+            } else if is_emergency {
+                (
+                    col(153, 27, 27, 235),
+                    col(248, 113, 113, 230),
+                    [254, 242, 242, 255],
+                )
+            } else {
+                (
+                    col(30, 41, 59, 238),
+                    col(96, 165, 250, 205),
+                    [241, 245, 249, 255],
+                )
+            };
+            fill_rounded(pix, bx, buttons_y, w, metrics.button_h, 8.0 * s, fill);
+            stroke_rounded(
+                pix,
+                bx + 0.5 * s,
+                buttons_y + 0.5 * s,
+                w - 1.0 * s,
+                metrics.button_h - 1.0 * s,
+                8.0 * s,
+                border,
+                1.1 * s,
+            );
+            if let Some(f) = bold {
+                let tw = text_width(f, metrics.font_size, BUTTON_LABELS[i]);
+                let tx = bx + (w - tw) / 2.0;
+                let baseline =
+                    text_baseline(f, metrics.font_size, buttons_y + metrics.button_h / 2.0);
+                draw_text(
+                    pix,
+                    f,
+                    metrics.font_size,
+                    tx,
+                    baseline,
+                    text_color,
+                    BUTTON_LABELS[i],
+                );
+            }
+            buttons.push(ControlButtonHit {
+                id: BUTTON_IDS[i],
+                enabled,
+                x: bx,
+                y: buttons_y,
+                w,
+                h: metrics.button_h,
+            });
+            bx += w + metrics.gap;
+        }
     }
+
+    buttons
 }
 
 #[cfg(test)]
@@ -2346,11 +2139,6 @@ mod tests {
         assert!(label.contains("OpenCode"));
         assert!(label.contains("reported by client"));
         assert!(label.contains("not verified"));
-
-        let panel_line = reported_client_line("OpenCode");
-        assert!(panel_line.contains("OpenCode"));
-        assert!(panel_line.contains("reported by client"));
-        assert!(panel_line.contains("not verified"));
     }
 
     #[test]
@@ -2362,18 +2150,6 @@ mod tests {
         assert!(!odd.contains('\t'));
         assert_eq!(friendly_source_name(&"x".repeat(100)).chars().count(), 28);
         assert_eq!(reported_identity_label("Evil\r\nName").matches('\n').count(), 0);
-    }
-
-    #[test]
-    fn profile_falls_back_to_conservative_observe() {
-        assert_eq!(effective_profile_from(None), "observe");
-        assert_eq!(effective_profile_from(Some("")), "observe");
-        assert_eq!(effective_profile_from(Some("   ")), "observe");
-        assert_eq!(effective_profile_from(Some("bogus-profile")), "observe");
-        assert_eq!(effective_profile_from(Some("trusted")), "observe");
-        assert_eq!(effective_profile_from(Some("  OBSERVE ")), "observe");
-        assert_eq!(effective_profile_from(Some("Supervised")), "supervised");
-        assert_eq!(effective_profile_from(Some("autonomous")), "autonomous");
     }
 
     #[test]
@@ -2459,56 +2235,34 @@ mod tests {
     }
 
     #[test]
-    fn status_display_keeps_emergency_guidance() {
-        let emergency = status_display_text("emergency", ControlStatusClass::Emergency);
+    fn control_guidance_only_for_paused_and_emergency() {
+        assert!(control_guidance(ControlStatusClass::Running).is_none());
+        assert!(control_guidance(ControlStatusClass::Unknown).is_none());
+        let emergency = control_guidance(ControlStatusClass::Emergency).unwrap_or("");
         assert!(emergency.contains("EMERGENCY STOP"));
         assert!(emergency.contains("Reactivate manually"));
-        let paused = status_display_text("paused by user", ControlStatusClass::Paused);
+        let paused = control_guidance(ControlStatusClass::Paused).unwrap_or("");
         assert!(paused.contains("PAUSED"));
         assert!(paused.contains("Continue"));
-        let long = status_display_text(&"x".repeat(300), ControlStatusClass::Running);
-        assert!(long.chars().count() <= 88);
-        assert!(!long.contains('\n'));
     }
 
     #[test]
-    fn control_layout_stays_inside_panel() {
+    fn panel_geometry_fits_controls_inside_panel() {
         for scale in [0.5f32, 1.0, 1.25, 1.5, 2.0, 2.5, 4.0] {
-            let layout = control_layout(scale);
-            assert!(layout.width > 0 && layout.height > 0);
-            assert!(layout.pad > 0);
-            assert!(layout.client_y < layout.status_y);
-            assert!(layout.status_y < layout.meta_y);
-            assert!(layout.meta_y < layout.buttons_y);
-            assert!(layout.buttons_y + layout.button_h <= layout.height);
+            let without = panel_geometry(None, 2, scale, false, ControlStatusClass::Running);
+            assert_eq!(without.panel_w, 460.0 * scale);
+            assert!(without.guidance.is_none());
+            let running = panel_geometry(None, 2, scale, true, ControlStatusClass::Running);
+            assert!(running.panel_w >= running.metrics.row_w + 28.0 * scale - 0.01);
+            assert!(running.panel_h > without.panel_h);
+            assert!(running.guidance.is_none());
+            let paused = panel_geometry(None, 2, scale, true, ControlStatusClass::Paused);
+            assert!(paused.guidance.is_some());
+            assert!(paused.panel_h > running.panel_h);
             for i in 0..4 {
-                assert!(layout.button_w[i] > 0);
-                assert!(layout.button_x[i] >= layout.pad);
-                assert!(
-                    layout.button_x[i] + layout.button_w[i]
-                        <= layout.width - layout.pad
-                );
-                if i > 0 {
-                    assert!(
-                        layout.button_x[i - 1] + layout.button_w[i - 1]
-                            < layout.button_x[i]
-                    );
-                }
+                assert!(running.metrics.widths[i] >= 62.0 * scale);
             }
         }
-        let center = control_layout(1.0);
-        assert_eq!(center.width, 600);
-    }
-
-    #[test]
-    fn panel_position_is_clamped_to_work_area() {
-        let (x, y) = panel_position(0, 0, 1920, 1040, 600, 128, 12);
-        assert_eq!((x, y), (1308, 900));
-        let (x, y) = panel_position(-1920, 0, 1920, 1040, 600, 128, 12);
-        assert_eq!((x, y), (-612, 900));
-        // Tiny work area: top-left margin wins instead of producing negative offsets.
-        let (x, y) = panel_position(0, 0, 300, 100, 600, 128, 12);
-        assert_eq!((x, y), (12, 12));
     }
 
     #[test]
@@ -2517,7 +2271,5 @@ mod tests {
         let long = sanitize_one_line(&"abcdef".repeat(10), 10);
         assert_eq!(long.chars().count(), 10);
         assert!(long.ends_with('…'));
-        assert_eq!(truncate_chars("short", 10), "short");
-        assert_eq!(truncate_chars("abcdef", 4), "abc…");
     }
 }

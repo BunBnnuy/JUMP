@@ -201,15 +201,15 @@ eliminate OS-level TOCTOU races.
   the current foreground window as the baseline, and low-level keyboard/mouse monitoring hooks
   must be installed; if the control state or hooks are unavailable, acquisition fails closed
   (`control_unavailable`).
-- **Pause and user takeover:** manual `Pause` or physical keyboard/mouse activity while a batch
-  owns control latches a pause. Injected JUMP input and clicks on JUMP's own overlay/control
-  windows do not trigger takeover. The script blocks at its next host-call checkpoint; paused
+- **Pause and user takeover:** manual `Pause` (overlay button) or physical keyboard/mouse activity
+  while a batch owns control latches a pause. Injected JUMP input and clicks on JUMP's visible
+  overlay control buttons do not trigger takeover. The script blocks at its next host-call checkpoint; paused
   time is excluded from the script timeout. On `Continue`, `Batch::checkpoint` revalidates that the
   foreground window exactly matches the acquisition baseline; if it changed, the batch stops with
   `foreground_changed`. Held keys are released when pausing, and pre-pause attached screenshots,
   click-coordinate space, marks, and UIA window selection are discarded because they are stale.
   No host call is replayed; scripts must recapture/re-inspect after resuming.
-- **Emergency stop:** the panel's `Emergency stop` button or physical `Ctrl+Alt+Pause` latches a
+- **Emergency stop:** the overlay's `Emergency stop` button or physical `Ctrl+Alt+Pause` latches a
   session-wide suspension, cancels queued waiters, and makes the active batch fail at its next
   checkpoint with `cancelled`; new acquisitions are rejected. `Reactivate manually` (rearm)
   clears the emergency latch and pause flags, but never revives a cancelled batch and never
@@ -228,16 +228,20 @@ eliminate OS-level TOCTOU races.
   DXGI capture restores its cache lazily. CodeMode never takes automatic screenshots and does not
   persist returned images to disk; explicit `jump.screenshot` calls attach images only when
   requested, and callers (MCP/agent/REPL/doctor) own how returned images are delivered or saved.
-- **On-screen safety controls:** while the MCP server, REPL, or agent enables the overlay
-  subsystem, a native topmost control panel provides `Pause`, `Continue`, `Emergency stop`, and
-  `Reactivate manually`. It is independent of the decorative activity overlay, ignores
-  `JUMP_OVERLAY=0` and `overlay::disable()`, blocks close messages, and is excluded from
-  captures. It shows shared control status, process elevation, the effective `JUMP_PROFILE`
-  (conservative `observe` display fallback for unset/unknown values), and the client identity
-  labeled as reported by the client, not verified.
-- The decorative overlay (blue border, label, last 3 actions, cursor ripples) redacts typed text
-  and UIA values to character counts and applies defense-in-depth redaction to action text. It
-  can be disabled with `JUMP_OVERLAY=0`; the safety control panel remains.
+- **On-screen safety controls:** the activity overlay (blue border, pill label, recent-actions
+  panel, cursor ripples) integrates the mouse-operated `Pause`, `Continue`, `Emergency stop`, and
+  `Reactivate manually` buttons directly in its actions panel. They are visible only while a
+  batch is active or while a pause/emergency latch needs user action — there is no separate
+  always-on control window. When paused or emergency-stopped, the overlay stays visible even if
+  `JUMP_OVERLAY=0` (or `overlay::disable()`) or after the activity grace period, so the user can
+  resume or reactivate manually. Mouse input passes through the overlay everywhere except the
+  visible buttons (`WM_NCHITTEST` returns `HTTRANSPARENT` elsewhere), clicks on those buttons do
+  not trigger the physical-takeover hook, and the overlay is excluded from captures. The pill
+  label carries the client identity marked as reported by the client, not verified, and guidance
+  lines explain paused/emergency states; raw status, elevation and profile are not shown.
+- The overlay redacts typed text and UIA values to character counts and applies
+  defense-in-depth redaction to action text. `JUMP_OVERLAY=0` hides the overlay during normal
+  activity; a paused or emergency-stopped state still shows it with the control buttons.
 - **Limits:** scripts are limited to 64 KiB (`MAX_SCRIPT_BYTES`), `timeoutMs` to 100–600000 ms
   (default 30000), attached images to 8 per call with a 4 MiB raw-JPEG per-image budget and an
   8 MiB total raw-JPEG budget per batch, and the MCP server accepts at most 8 in-flight
@@ -250,9 +254,9 @@ eliminate OS-level TOCTOU races.
   `run_script` is invoked: it prevents a not-yet-started request from running, but does not cancel
   a script already inside `run_script` and never triggers the global emergency stop for other
   jobs. Process termination cannot run cleanup.
-- **Control panel and control-state limits:** buttons are mouse-operated native buttons (no
-  keyboard focus activation) positioned once at startup without live re-layout on
-  DPI/monitor changes; button enablement is classified heuristically from status text. Control
+- **Overlay control and control-state limits:** the buttons are drawn in the layered overlay
+  (mouse-only, no keyboard focus activation) and re-laid out from the primary monitor scale on
+  each render; button enablement is classified heuristically from status text. Control
   coordination is session-local (not across different Windows sessions/desktops), and the
   foreground baseline is an exact HWND match. A standard-integrity JUMP cannot send input to
   elevated windows due to UIPI; UAC/secure desktop/lock screen cannot be automated.
@@ -424,10 +428,11 @@ same CodeMode sandbox with policy checks on nested operations. Flow names are va
 - **App cache:** the Start Menu/UWP index is cached for 12 h at
   `%LOCALAPPDATA%\JUMP\apps-cache.json` unless running elevated; use `jump apps --refresh` or
   `jump.apps(query, {refresh:true})` to rescan.
-- **Pause and stop shortcuts:** click the native control panel's `Pause`, `Continue`,
-  `Emergency stop`, or `Reactivate manually` buttons. Physical `Ctrl+Alt+Pause` triggers the
-  emergency stop; any physical keyboard/mouse activity during a batch latches a takeover pause
-  that requires `Continue` and an unchanged foreground window.
+- **Pause and stop shortcuts:** click `Pause`, `Continue`, `Emergency stop`, or `Reactivate
+  manually` in the activity overlay panel (visible while a batch is active or paused/stopped).
+  Physical `Ctrl+Alt+Pause` triggers the emergency stop; any physical keyboard/mouse activity
+  during a batch latches a takeover pause that requires `Continue` and an unchanged foreground
+  window.
 - **Localized Windows:** shortcut labels and app aliases can differ by Windows display language;
   JUMP includes English/Spanish app aliases and documents localized shortcut caveats in `help`.
 

@@ -396,25 +396,27 @@ await jump.flows.remove("bloc-escribir") // -> { removed: true|false }
 
 - **Human takeover:** low-level keyboard and mouse hooks watch physical activity while a batch owns control.
   Physical keyboard/mouse activity (including clicking outside JUMP's own windows) latches a takeover pause;
-  JUMP-injected input and clicks on JUMP's decorative overlay or native control panel are ignored. Any explicit
-  `Pause` from the panel also latches a pause. The batch blocks at its next host-call checkpoint; pause time is
+  JUMP-injected input and clicks on JUMP's visible overlay control buttons are ignored. Any explicit
+  `Pause` from the overlay also latches a pause. The batch blocks at its next host-call checkpoint; pause time is
   excluded from the script timeout. Held keys are released and attached screenshots, click-coordinate space,
   marks, and UIA window selection are cleared because they are stale. No host call is replayed after resume.
 - **Continue:** clears manual/takeover pause, then `Batch::checkpoint` requires the foreground window to match
   the acquisition baseline exactly; if it changed, the batch stops with `foreground_changed`. After `Continue`,
   re-capture screenshots, re-create marks, and re-inspect UIA state before acting.
-- **Emergency stop:** the native control panel's `Emergency stop` button or the physical `Ctrl+Alt+Pause` chord
+- **Emergency stop:** the overlay panel's `Emergency stop` button or the physical `Ctrl+Alt+Pause` chord
   latches a session-wide suspension, cancels queued waiters, and makes the active batch fail at its next
   checkpoint with `cancelled`; new acquisitions are rejected. `Reactivate manually` (rearm) clears the emergency
   latch and pause flags, but never revives a cancelled batch and never preempts a live owner that has not released
   yet.
-- **Native controls:** a separate topmost control window with mouse-operated `Pause`, `Continue`,
-  `Emergency stop`, and `Reactivate manually` buttons is independent of the decorative activity overlay. It
-  ignores `JUMP_OVERLAY=0` / `overlay::disable()`, blocks close messages, is excluded from captures, and shows
-  shared control status, process elevation, effective `JUMP_PROFILE` (conservative `observe` fallback display),
-  and the client label marked reported/unverified. Its buttons do not take keyboard focus, it is positioned once
-  at startup without live DPI/monitor re-layout, and button enablement is heuristic from status text. `Pause` and
-  `Continue` are mouse-operated panel buttons only; `Ctrl+Alt+Pause` is the physical emergency-stop chord.
+- **On-screen controls:** the activity overlay (pill with the client label marked reported/unverified, plus the
+  recent-actions panel) draws mouse-operated `Pause`, `Continue`, `Emergency stop`, and `Reactivate manually`
+  buttons inside the actions panel only while a batch is active or a pause/emergency latch needs action — there
+  is no separate always-on control window. When paused or emergency-stopped the overlay stays visible even with
+  `JUMP_OVERLAY=0` / `overlay::disable()` or after the activity grace period, so the buttons stay reachable.
+  Mouse input passes through the overlay except over the visible buttons, clicks on those buttons do not trigger
+  the physical-takeover hook, and the overlay is excluded from captures. Buttons do not take keyboard focus and
+  enablement is heuristic from status text. `Pause` and `Continue` are mouse-operated overlay buttons only;
+  `Ctrl+Alt+Pause` is the physical emergency-stop chord.
 - **MCP request cancellation:** `notifications/cancelled` or transport disconnect is checked once immediately
   before `run_script` starts. A not-yet-started request returns without running anything. It never triggers the
   global emergency stop, so it does not cancel unrelated queued or running jobs. CodeMode exposes no per-job
