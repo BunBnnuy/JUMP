@@ -29,3 +29,30 @@ pub fn ensure_dpi_awareness() -> DpiInit {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::HiDpi::{AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext};
+
+    #[test]
+    fn awareness_is_idempotent_and_applies_to_new_threads() {
+        let first = ensure_dpi_awareness();
+        let second = ensure_dpi_awareness();
+        assert_eq!(first.aware_v2, second.aware_v2);
+        assert_eq!(first.error, second.error);
+        if first.aware_v2 {
+            // The hook and overlay threads are spawned after initialization and inherit it.
+            let matches = std::thread::spawn(|| unsafe {
+                AreDpiAwarenessContextsEqual(
+                    GetThreadDpiAwarenessContext(),
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                )
+                .as_bool()
+            })
+            .join()
+            .expect("query thread awareness");
+            assert!(matches);
+        }
+    }
+}

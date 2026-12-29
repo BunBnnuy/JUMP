@@ -429,7 +429,9 @@ await jump.flows.remove("bloc-escribir") // -> { removed: true|false }
   marks, and UIA window selection are cleared because they are stale. No host call is replayed after resume.
 - **Continue:** clears manual/takeover pause, then `Batch::checkpoint` requires the foreground window to match
   the acquisition baseline exactly; if it changed, the batch stops with `foreground_changed`. After `Continue`,
-  re-capture screenshots, re-create marks, and re-inspect UIA state before acting.
+  re-capture screenshots, re-create marks, and re-inspect UIA state before acting. For 750 ms after `Continue`,
+  plain mouse movement does not latch a new takeover (clicks, wheel, and keys still do). A takeover pause ends with
+  the batch that caused it; a manual `Pause` stays latched until `Continue`.
 - **Emergency stop:** the overlay panel's `Emergency stop` button or the physical `Ctrl+Alt+Pause` chord
   latches a session-wide suspension, cancels queued waiters, and makes the active batch fail at its next
   checkpoint with `cancelled`; new acquisitions are rejected. `Reactivate manually` (rearm) clears the emergency

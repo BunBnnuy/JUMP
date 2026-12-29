@@ -41,6 +41,7 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     PAGE_READWRITE, UnmapViewOfFile,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcessId, GetProcessTimes, OpenProcess,
     PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, ReleaseMutex, SetEvent,
@@ -55,10 +56,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
     LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, TranslateMessage,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 use windows::core::PCWSTR;
+
+use crate::dpi::{DpiInit, ensure_dpi_awareness};
 
 const PROD_NAMESPACE: &str = "JUMP.Control.V1";
 
@@ -76,6 +79,9 @@ const MAX_QUEUE: usize = 64;
 const JOB_ID_MAX: usize = 64;
 const QUEUE_POLL_MS: u32 = 15;
 const INFINITE_WAIT_MS: u32 = u32::MAX;
+/// After `Continue`, plain mouse movement does not latch a new takeover pause for this long, so the
+/// hand leaving the button does not undo the click. Buttons, wheel and keyboard still latch it.
+const RESUME_MOVE_GRACE_MS: u32 = 750;
 const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 
 const MOD_CTRL_L: u32 = 1 << 0;
@@ -114,7 +120,9 @@ struct SharedState {
     magic: u32,
     version: u32,
     size: u32,
-    _reserved: u32,
+    /// `GetTickCount` value of the last resume (0 = none). Lock-free; shared so the hooks of every
+    /// JUMP process honor the grace. Reuses a previously reserved, always-zero layout slot.
+    resume_tick: AtomicU32,
     next_ticket: u64,
     owner_ticket: u64,
     owner_start: u64,
@@ -312,9 +320,13 @@ unsafe fn read_owner_job_locked(ptr: *mut SharedState) -> String {
     }
 }
 
+/// Clears the owner and its automatic takeover pause, which must not outlive the batch that caused
+/// it. Manual pause is a separate flag and stays latched. `owner_active` is cleared first so a
+/// concurrent hook either sees no owner or rolls back its own latch.
 unsafe fn clear_owner_locked(ptr: *mut SharedState) {
     unsafe {
         (*ptr).owner_active.store(0, Ordering::Release);
+        (*ptr).takeover_pause.store(0, Ordering::Release);
         (*ptr).owner_live_ticket.store(0, Ordering::Release);
         (*ptr).owner_batch_epoch.store(0, Ordering::Release);
         write_u32(addr_of_mut!((*ptr).owner_pid), 0);
@@ -454,6 +466,21 @@ unsafe fn clear_pause_raw(ptr: *mut SharedState) {
         (*ptr).pause_manual.store(0, Ordering::Release);
         (*ptr).takeover_pause.store(0, Ordering::Release);
     }
+}
+
+/// Clears the pause flags and starts the movement grace. The tick is published first so no hook can
+/// observe the cleared pause without the grace.
+unsafe fn resume_raw(ptr: *mut SharedState, now_tick: u32) {
+    unsafe {
+        (*ptr).resume_tick.store(now_tick.max(1), Ordering::Release);
+        clear_pause_raw(ptr);
+    }
+}
+
+unsafe fn in_resume_grace_raw(ptr: *mut SharedState, now_tick: u32) -> bool {
+    let resumed = unsafe { (*ptr).resume_tick.load(Ordering::Acquire) };
+    // Wrapping arithmetic keeps the comparison valid when the tick counter rolls over.
+    resumed != 0 && now_tick.wrapping_sub(resumed) < RESUME_MOVE_GRACE_MS
 }
 
 unsafe fn trigger_emergency_raw(ptr: *mut SharedState) {
@@ -610,6 +637,11 @@ fn request_takeover_from_hook() {
     }
 }
 
+fn in_resume_grace_from_hook() -> bool {
+    let shared = HOOK_SHARED.load(Ordering::Acquire);
+    !shared.is_null() && unsafe { in_resume_grace_raw(shared, GetTickCount()) }
+}
+
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
@@ -648,7 +680,11 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if !is_injected_mouse_event(info.flags, info.dwExtraInfo) {
             let msg = wparam.0 as u32;
-            let excluded = is_mouse_button_message(msg) && overlay_blocks_click(info.pt);
+            let excluded = if msg == WM_MOUSEMOVE {
+                in_resume_grace_from_hook()
+            } else {
+                is_mouse_button_message(msg) && overlay_blocks_click(info.pt)
+            };
             if !excluded {
                 request_takeover_from_hook();
             }
@@ -691,7 +727,14 @@ fn hook_thread_main(tx: mpsc::SyncSender<Result<(), String>>) {
     let _ = unsafe { UnhookWindowsHookEx(keyboard) };
 }
 
-fn start_input_hooks(shared: *mut SharedState, wake: HANDLE) -> Result<(), String> {
+/// Installs the hooks. Requires the [`DpiInit`] result so process DPI awareness is always settled
+/// first: hook points are compared with physical-pixel button rectangles, and `starting` reaches
+/// this path before any controller or overlay window exists.
+fn start_input_hooks(
+    _dpi: DpiInit,
+    shared: *mut SharedState,
+    wake: HANDLE,
+) -> Result<(), String> {
     HOOK_SHARED.store(shared, Ordering::Release);
     HOOK_WAKE.store(wake.0 as isize, Ordering::Release);
     HOOK_MODS.store(initial_modifier_bits(), Ordering::Release);
@@ -911,7 +954,7 @@ impl Runtime {
 
     fn request_resume(&self) {
         unsafe {
-            clear_pause_raw(self.shared_ptr());
+            resume_raw(self.shared_ptr(), GetTickCount());
         }
         self.signal_wake();
     }
@@ -1123,7 +1166,7 @@ fn init_runtime_with(namespace: &str, install_hooks: bool) -> Result<Runtime, St
         unsafe { init_shared_if_needed(rt.shared_ptr()) };
     }
     if install_hooks {
-        let hook_result = start_input_hooks(rt.shared_ptr(), rt._wake.0);
+        let hook_result = start_input_hooks(ensure_dpi_awareness(), rt.shared_ptr(), rt._wake.0);
         rt.hook_error = hook_result.err();
     }
     Ok(rt)
@@ -1558,6 +1601,7 @@ pub fn pause() {
 }
 
 /// Clears manual/takeover pause. Batches continue only after foreground revalidation passes.
+/// Plain mouse movement does not latch a new takeover pause for a short grace afterwards.
 pub fn resume() {
     if let Ok(rt) = runtime() {
         rt.request_resume();
@@ -1591,7 +1635,7 @@ mod tests {
     use std::mem::MaybeUninit;
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::Arc;
-    use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEMOVE, WM_MOUSEWHEEL};
+    use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL;
 
     struct TestShared {
         storage: Box<MaybeUninit<SharedState>>,
@@ -1820,6 +1864,108 @@ mod tests {
             clear_pause_raw(ptr);
             assert!(!is_paused_raw(ptr));
         }
+    }
+
+    #[test]
+    fn releasing_or_reaping_owner_clears_takeover_but_keeps_manual_pause() {
+        let mut shared = TestShared::new();
+        let ptr = shared.ptr();
+        unsafe {
+            // Normal release.
+            assert!(enqueue_locked(ptr, 1, 100, 1).is_ok());
+            assert_eq!(grant_owner_locked(ptr, 1, 100, 1, "job-1", 0), Ok(true));
+            assert!(request_takeover_pause_raw(ptr));
+            clear_owner_locked(ptr);
+            assert!(!is_paused_raw(ptr));
+
+            // Owner process died while paused by takeover.
+            assert!(enqueue_locked(ptr, 2, 100, 1).is_ok());
+            assert_eq!(grant_owner_locked(ptr, 2, 100, 1, "job-2", 0), Ok(true));
+            assert!(request_takeover_pause_raw(ptr));
+            reap_locked_with(ptr, &|_, _| false);
+            assert!(!is_paused_raw(ptr));
+
+            // An explicit manual pause survives the release.
+            assert!(enqueue_locked(ptr, 3, 100, 1).is_ok());
+            assert_eq!(grant_owner_locked(ptr, 3, 100, 1, "job-3", 0), Ok(true));
+            request_manual_pause_raw(ptr);
+            assert!(request_takeover_pause_raw(ptr));
+            clear_owner_locked(ptr);
+            assert_eq!((*ptr).takeover_pause.load(Ordering::Acquire), 0);
+            assert!(is_paused_raw(ptr));
+        }
+    }
+
+    #[test]
+    fn resume_grace_is_bounded_and_survives_tick_rollover() {
+        let mut shared = TestShared::new();
+        let ptr = shared.ptr();
+        unsafe {
+            // Never resumed: no grace, even right after boot.
+            assert!(!in_resume_grace_raw(ptr, 0));
+            assert!(!in_resume_grace_raw(ptr, 10));
+
+            request_manual_pause_raw(ptr);
+            resume_raw(ptr, 10_000);
+            assert!(!is_paused_raw(ptr));
+            assert!(in_resume_grace_raw(ptr, 10_000));
+            assert!(in_resume_grace_raw(ptr, 10_000 + RESUME_MOVE_GRACE_MS - 1));
+            assert!(!in_resume_grace_raw(ptr, 10_000 + RESUME_MOVE_GRACE_MS));
+
+            resume_raw(ptr, u32::MAX - 100);
+            assert!(in_resume_grace_raw(ptr, 200));
+            assert!(!in_resume_grace_raw(ptr, RESUME_MOVE_GRACE_MS));
+        }
+    }
+
+    /// Drives the real hook procedures against private state: only movement is ignored during the
+    /// grace. This is the only test that touches the process-wide hook globals.
+    #[test]
+    fn resume_grace_ignores_only_mouse_movement_in_hooks() {
+        fn mouse(msg: u32) {
+            let info = MSLLHOOKSTRUCT::default();
+            unsafe {
+                mouse_hook_proc(0, WPARAM(msg as usize), LPARAM(addr_of!(info) as isize));
+            }
+        }
+        fn key_down() {
+            let info = KBDLLHOOKSTRUCT {
+                vkCode: 0x41,
+                ..Default::default()
+            };
+            unsafe {
+                keyboard_hook_proc(
+                    0,
+                    WPARAM(WM_KEYDOWN as usize),
+                    LPARAM(addr_of!(info) as isize),
+                );
+            }
+        }
+
+        let mut shared = TestShared::new();
+        let ptr = shared.ptr();
+        HOOK_SHARED.store(ptr, Ordering::Release);
+        let input: [(&str, fn(), bool); 4] = [
+            ("move", || mouse(WM_MOUSEMOVE), false),
+            ("button", || mouse(WM_LBUTTONDOWN), true),
+            ("wheel", || mouse(WM_MOUSEWHEEL), true),
+            ("key", key_down, true),
+        ];
+        unsafe {
+            (*ptr).owner_active.store(1, Ordering::Release);
+            for (name, send, pauses_in_grace) in input {
+                resume_raw(ptr, GetTickCount());
+                send();
+                assert_eq!(is_paused_raw(ptr), pauses_in_grace, "{name} in grace");
+
+                // Expired grace: every physical input latches the takeover pause.
+                let expired = GetTickCount().wrapping_sub(RESUME_MOVE_GRACE_MS + 1);
+                resume_raw(ptr, expired);
+                send();
+                assert!(is_paused_raw(ptr), "{name} after grace");
+            }
+        }
+        HOOK_SHARED.store(raw_ptr::null_mut(), Ordering::Release);
     }
 
     #[test]

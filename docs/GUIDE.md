@@ -228,6 +228,9 @@ eliminate OS-level TOCTOU races.
   `foreground_changed`. Held keys are released when pausing, and pre-pause attached screenshots,
   click-coordinate space, marks, and UIA window selection are discarded because they are stale.
   No host call is replayed; scripts must recapture/re-inspect after resuming.
+  For 750 ms after `Continue`, plain mouse movement does not latch a new takeover (clicks, wheel,
+  and keys still do). A takeover pause ends with the batch that caused it; a manual `Pause` stays
+  latched until `Continue`.
 - **Emergency stop:** the overlay's `Emergency stop` button or physical `Ctrl+Alt+Pause` latches a
   session-wide suspension, cancels queued waiters, and makes the active batch fail at its next
   checkpoint with `cancelled`; new acquisitions are rejected. `Reactivate manually` (rearm)
