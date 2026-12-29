@@ -843,6 +843,27 @@ struct HitState {
     buttons: Vec<ControlButtonHit>,
 }
 
+impl HitState {
+    /// Finds the visible button at a client-area point. The overlay is a borderless popup placed
+    /// at the virtual desktop origin, so client coordinates are already pixmap coordinates.
+    fn button_at_client(&self, x: i32, y: i32) -> Option<ControlButtonHit> {
+        if !self.visible {
+            return None;
+        }
+        let (x, y) = (x as f32, y as f32);
+        self.buttons
+            .iter()
+            .find(|b| x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h)
+            .copied()
+    }
+
+    /// Finds the visible button at a physical screen point. The virtual desktop origin is negative
+    /// when a secondary monitor sits to the left of or above the primary one.
+    fn button_at_screen(&self, x: i32, y: i32) -> Option<ControlButtonHit> {
+        self.button_at_client(x - self.origin.0, y - self.origin.1)
+    }
+}
+
 static HIT_STATE: OnceLock<Mutex<HitState>> = OnceLock::new();
 
 fn hit_state() -> &'static Mutex<HitState> {
@@ -876,35 +897,7 @@ fn clear_hit_state() {
 /// latch a physical-takeover pause).
 pub fn hit_test_control(x: i32, y: i32) -> bool {
     let st = lock(hit_state());
-    if !st.visible {
-        return false;
-    }
-    let lx = x - st.origin.0;
-    let ly = y - st.origin.1;
-    st.buttons.iter().any(|b| {
-        (lx as f32) >= b.x
-            && (lx as f32) < b.x + b.w
-            && (ly as f32) >= b.y
-            && (ly as f32) < b.y + b.h
-    })
-}
-
-fn button_at_screen(x: i32, y: i32) -> Option<ControlButtonHit> {
-    let st = lock(hit_state());
-    if !st.visible {
-        return None;
-    }
-    let lx = x - st.origin.0;
-    let ly = y - st.origin.1;
-    st.buttons
-        .iter()
-        .find(|b| {
-            (lx as f32) >= b.x
-                && (lx as f32) < b.x + b.w
-                && (ly as f32) >= b.y
-                && (ly as f32) < b.y + b.h
-        })
-        .copied()
+    st.button_at_screen(x, y).is_some()
 }
 
 fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
@@ -913,12 +906,22 @@ fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+/// Inert button used by tests so clicks never touch the real shared control state.
+#[cfg(test)]
+const TEST_BTN_ID: u32 = 9001;
+#[cfg(test)]
+static TEST_CLICKS: AtomicU64 = AtomicU64::new(0);
+
 fn apply_control_click(id: u32) {
     match id {
         BTN_PAUSE_ID => crate::control::pause(),
         BTN_CONTINUE_ID => crate::control::resume(),
         BTN_EMERGENCY_ID => crate::control::emergency(),
         BTN_REARM_ID => crate::control::rearm(),
+        #[cfg(test)]
+        TEST_BTN_ID => {
+            TEST_CLICKS.fetch_add(1, Ordering::SeqCst);
+        }
         _ => {}
     }
 }
@@ -942,8 +945,10 @@ unsafe extern "system" fn overlay_wndproc(
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
+            // Unlike WM_NCHITTEST (screen coordinates), button messages carry client coordinates.
             let (x, y) = lparam_xy(lparam);
-            if let Some(btn) = button_at_screen(x, y) {
+            let hit = lock(hit_state()).button_at_client(x, y);
+            if let Some(btn) = hit {
                 if btn.enabled {
                     apply_control_click(btn.id);
                 }
@@ -2526,6 +2531,94 @@ mod tests {
             assert!(hidden_paused.panel_h > hidden_running.panel_h);
             assert!(hidden_paused.guidance.is_some());
         }
+    }
+
+    fn hit_state_with_origin(origin: (i32, i32)) -> HitState {
+        HitState {
+            origin,
+            visible: true,
+            buttons: vec![
+                ControlButtonHit {
+                    id: BTN_CONTINUE_ID,
+                    enabled: true,
+                    x: 2800.0,
+                    y: 90.0,
+                    w: 80.0,
+                    h: 35.0,
+                },
+                ControlButtonHit {
+                    id: BTN_EMERGENCY_ID,
+                    enabled: true,
+                    x: 2889.0,
+                    y: 90.0,
+                    w: 120.0,
+                    h: 35.0,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn client_and_screen_hits_agree_for_any_virtual_desktop_origin() {
+        // Secondary monitor right of, left of, above, and above-left of the primary.
+        for origin in [(0, 0), (-1920, 0), (0, -1080), (-2560, -360)] {
+            let st = hit_state_with_origin(origin);
+            for (client, expected) in [
+                ((2820, 100), Some(BTN_CONTINUE_ID)),
+                ((2900, 100), Some(BTN_EMERGENCY_ID)),
+                ((2884, 100), None), // gap between buttons
+                ((2820, 125), None), // bottom edge is exclusive
+            ] {
+                let screen = (client.0 + origin.0, client.1 + origin.1);
+                assert_eq!(
+                    st.button_at_client(client.0, client.1).map(|b| b.id),
+                    expected,
+                    "client {client:?} origin {origin:?}"
+                );
+                assert_eq!(
+                    st.button_at_screen(screen.0, screen.1).map(|b| b.id),
+                    expected,
+                    "screen {screen:?} origin {origin:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_buttons_are_never_hit() {
+        let mut st = hit_state_with_origin((-1920, 0));
+        st.visible = false;
+        assert!(st.button_at_client(2820, 100).is_none());
+        assert!(st.button_at_screen(900, 100).is_none());
+    }
+
+    /// Drives the real window procedure: hover uses screen coordinates and the click uses client
+    /// coordinates, and both must resolve to the same button with a negative desktop origin.
+    #[test]
+    fn wndproc_resolves_hover_and_click_with_negative_origin() {
+        fn point_lparam(x: i32, y: i32) -> LPARAM {
+            LPARAM((((y as u32 & 0xFFFF) << 16) | (x as u32 & 0xFFFF)) as isize)
+        }
+        let button = ControlButtonHit {
+            id: TEST_BTN_ID,
+            enabled: true,
+            x: 2800.0,
+            y: 90.0,
+            w: 80.0,
+            h: 35.0,
+        };
+        update_hit_state((-1920, 0), true, &[button]);
+        let send = |msg, x, y| unsafe {
+            overlay_wndproc(HWND::default(), msg, WPARAM(0), point_lparam(x, y)).0
+        };
+        assert_eq!(send(WM_NCHITTEST, 900, 100), 1);
+        assert_eq!(send(WM_NCHITTEST, 2820, 100), -1);
+        TEST_CLICKS.store(0, Ordering::SeqCst);
+        send(WM_LBUTTONDOWN, 2820, 100);
+        assert_eq!(TEST_CLICKS.load(Ordering::SeqCst), 1);
+        send(WM_LBUTTONDOWN, 900, 100);
+        assert_eq!(TEST_CLICKS.load(Ordering::SeqCst), 1);
+        clear_hit_state();
     }
 
     #[test]
