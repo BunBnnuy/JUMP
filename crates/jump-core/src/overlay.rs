@@ -1475,6 +1475,14 @@ fn control_button_states(class: ControlStatusClass) -> [bool; 4] {
 // ---------------------------------------------------------------------------
 
 impl Fonts {
+    fn strong(&self) -> Option<&FontArc> {
+        self.bold.as_ref().or(self.regular.as_ref())
+    }
+
+    fn body(&self) -> Option<&FontArc> {
+        self.regular.as_ref().or(self.bold.as_ref())
+    }
+
     fn load() -> Self {
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
         let fdir = format!("{windir}\\Fonts");
@@ -1483,6 +1491,7 @@ impl Fonts {
             &format!("{fdir}\\arial.ttf"),
         ]);
         let bold = load_font(&[
+            &format!("{fdir}\\seguisb.ttf"),
             &format!("{fdir}\\segoeuib.ttf"),
             &format!("{fdir}\\arialbd.ttf"),
             &format!("{fdir}\\segoeui.ttf"),
@@ -1502,8 +1511,15 @@ fn load_font(paths: &[&str]) -> Option<FontArc> {
     None
 }
 
+/// Converts a typographic (em) pixel size into ab_glyph's scale, which measures the full
+/// ascent-to-descent height. Without this, Segoe UI renders about 25% smaller than requested.
+fn em_scale(font: &FontArc, size: f32) -> PxScale {
+    let em = font.units_per_em().unwrap_or(1.0).max(1.0);
+    PxScale::from(size * font.height_unscaled() / em)
+}
+
 fn text_width(font: &FontArc, size: f32, text: &str) -> f32 {
-    let scaled = font.as_scaled(PxScale::from(size));
+    let scaled = font.as_scaled(em_scale(font, size));
     let mut w = 0.0f32;
     let mut prev: Option<GlyphId> = None;
     for ch in text.chars() {
@@ -1517,9 +1533,11 @@ fn text_width(font: &FontArc, size: f32, text: &str) -> f32 {
     w
 }
 
-fn text_baseline(font: &FontArc, size: f32, center_y: f32) -> f32 {
-    let scaled = font.as_scaled(PxScale::from(size));
-    center_y + (scaled.ascent() - scaled.descent()) / 2.0
+/// Baseline that optically centers capital letters on `center_y`, snapped to a whole pixel so
+/// horizontal stems stay crisp.
+fn text_baseline(size: f32, center_y: f32) -> f32 {
+    const CAP_HEIGHT: f32 = 0.70;
+    (center_y + size * CAP_HEIGHT / 2.0).round()
 }
 
 fn fit_text(font: &FontArc, size: f32, text: &str, max_w: f32) -> String {
@@ -1529,7 +1547,7 @@ fn fit_text(font: &FontArc, size: f32, text: &str, max_w: f32) -> String {
     if text_width(font, size, text) <= max_w {
         return text.to_string();
     }
-    let scaled = font.as_scaled(PxScale::from(size));
+    let scaled = font.as_scaled(em_scale(font, size));
     let ell_w = scaled.h_advance(scaled.glyph_id('…'));
     let mut out = String::new();
     let mut w = 0.0f32;
@@ -1559,7 +1577,7 @@ fn draw_text(
     rgba: [u8; 4],
     text: &str,
 ) {
-    let scale = PxScale::from(size);
+    let scale = em_scale(font, size);
     let scaled = font.as_scaled(scale);
     let w = pix.width() as i32;
     let h = pix.height() as i32;
@@ -1606,8 +1624,41 @@ fn draw_text(
 // Drawing (tiny-skia)
 // ---------------------------------------------------------------------------
 
+// Palette: near-opaque neutral surfaces so the content behind never competes with the text, one
+// blue accent, and red/amber reserved for the emergency and paused states.
+const SURFACE: [u8; 4] = [22, 24, 30, 252];
+const HAIRLINE: [u8; 4] = [255, 255, 255, 44];
+const ACCENT: [u8; 4] = [47, 128, 255, 255];
+const ACCENT_SOFT: [u8; 4] = [96, 165, 250, 255];
+const TEXT_PRIMARY: [u8; 4] = [248, 250, 252, 255];
+const TEXT_SECONDARY: [u8; 4] = [184, 192, 204, 255];
+const TEXT_MUTED: [u8; 4] = [148, 157, 172, 255];
+const TEXT_DISABLED: [u8; 4] = [132, 140, 154, 255];
+const DANGER_TEXT: [u8; 4] = [252, 148, 148, 255];
+const WARNING_TEXT: [u8; 4] = [250, 210, 90, 255];
+
+// Panel layout in logical pixels (multiplied by the monitor scale).
+const PANEL_PAD: f32 = 16.0;
+const PANEL_RADIUS: f32 = 12.0;
+const ACTIONS_PANEL_W: f32 = 520.0;
+const CONTROLS_PANEL_W: f32 = 460.0;
+const TITLE_H: f32 = 14.0;
+const TITLE_GAP: f32 = 8.0;
+const ROW_H: f32 = 28.0;
+const SECTION_GAP: f32 = 24.0;
+const GUIDANCE_H: f32 = 32.0;
+const GUIDANCE_GAP: f32 = 12.0;
+
 fn col(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color::from_rgba8(r, g, b, a)
+}
+
+fn rgba(c: [u8; 4]) -> Color {
+    col(c[0], c[1], c[2], c[3])
+}
+
+fn with_alpha(c: [u8; 4], a: u8) -> Color {
+    col(c[0], c[1], c[2], a)
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {
@@ -1672,6 +1723,34 @@ fn stroke_rounded(
     if let Some(path) = rounded_rect_path(x, y, w, h, r) {
         stroke_path(pix, &path, color, width);
     }
+}
+
+/// Shared background for the pill and the panel: soft shadow, solid surface, hairline border.
+fn draw_surface(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, radius: f32, s: f32) {
+    for spread in [8.0f32, 6.0, 4.0, 2.0, 0.0] {
+        let e = spread * s;
+        fill_rounded(
+            pix,
+            x - e,
+            y - e + 3.0 * s,
+            w + e * 2.0,
+            h + e * 2.0,
+            radius + e,
+            col(0, 0, 0, 16),
+        );
+    }
+    fill_rounded(pix, x, y, w, h, radius, rgba(SURFACE));
+    let line = s.max(1.0);
+    stroke_rounded(
+        pix,
+        x + line / 2.0,
+        y + line / 2.0,
+        w - line,
+        h - line,
+        radius - line / 2.0,
+        rgba(HAIRLINE),
+        line,
+    );
 }
 
 fn fill_circle(pix: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
@@ -1758,91 +1837,89 @@ fn local_hms() -> String {
     format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
 }
 
-fn pill_info(bold: Option<&FontArc>, source: &str, s: f32) -> (f32, f32, f32, f32, f32, f32) {
+/// Splits the identity label into its main statement and the parenthesized trust note so each can
+/// have its own visual weight. The concatenation is always the unmodified label.
+fn split_identity_label(label: &str) -> (&str, &str) {
+    label.split_at(label.rfind('(').unwrap_or(label.len()))
+}
+
+struct PillMetrics {
+    w: f32,
+    h: f32,
+    pad_x: f32,
+    dot_r: f32,
+    gap: f32,
+    main_size: f32,
+    note_size: f32,
+    main_w: f32,
+}
+
+fn pill_metrics(fonts: &Fonts, source: &str, s: f32) -> PillMetrics {
     let label = reported_identity_label(source);
-    let label_size = 16.0 * s;
-    let label_w = bold
-        .map(|f| text_width(f, label_size, &label))
+    let (main, note) = split_identity_label(&label);
+    let main_size = 14.0 * s;
+    let note_size = 12.5 * s;
+    let main_w = fonts
+        .strong()
+        .map(|f| text_width(f, main_size, main))
+        .unwrap_or(0.0);
+    let note_w = fonts
+        .body()
+        .map(|f| text_width(f, note_size, note))
         .unwrap_or(0.0);
     let pad_x = 16.0 * s;
-    let dot_r = 4.6 * s;
-    let gap = 10.0 * s;
-    let pill_h = 38.0 * s;
-    let pill_w = pad_x * 2.0 + dot_r * 2.0 + gap + label_w;
-    (pill_w, pill_h, pad_x, dot_r, gap, label_size)
+    let dot_r = 4.0 * s;
+    let gap = 11.0 * s;
+    PillMetrics {
+        w: (pad_x * 2.0 + dot_r * 2.0 + gap + main_w + note_w).ceil(),
+        h: (38.0 * s).round(),
+        pad_x,
+        dot_r,
+        gap,
+        main_size,
+        note_size,
+        main_w,
+    }
 }
 
 fn draw_outline(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, s: f32) {
-    let glow_w = 10.0 * s;
-    let core_w = 3.6 * s;
-    let inset = glow_w / 2.0 + 2.0 * s;
+    // Glow that fades out from a thin solid line; the widest layer ends exactly at the region edge.
+    const LAYERS: [(f32, u8); 4] = [(12.0, 20), (8.5, 34), (5.5, 60), (2.5, 255)];
+    let inset = LAYERS[0].0 / 2.0 * s;
     let bw = w - inset * 2.0;
     let bh = h - inset * 2.0;
     if bw <= 4.0 || bh <= 4.0 {
         return;
     }
-    let radius = (15.0 * s).min(bw / 2.0).min(bh / 2.0).max(2.0);
+    let radius = (12.0 * s).min(bw / 2.0).min(bh / 2.0).max(2.0);
     if let Some(path) = rounded_rect_path(x + inset, y + inset, bw, bh, radius) {
-        stroke_path(pix, &path, col(56, 132, 255, 46), glow_w);
-        stroke_path(pix, &path, col(47, 128, 255, 238), core_w);
+        for (width, alpha) in LAYERS {
+            stroke_path(pix, &path, with_alpha(ACCENT, alpha), width * s);
+        }
     }
 }
 
-fn draw_pill(
-    pix: &mut Pixmap,
-    bold: Option<&FontArc>,
-    source: &str,
-    pill_x: f32,
-    pill_y: f32,
-    s: f32,
-) {
+fn draw_pill(pix: &mut Pixmap, fonts: &Fonts, source: &str, pill_x: f32, pill_y: f32, s: f32) {
     let label = reported_identity_label(source);
-    let (pill_w, pill_h, pad_x, dot_r, gap, label_size) = pill_info(bold, source, s);
+    let (main, note) = split_identity_label(&label);
+    let m = pill_metrics(fonts, source, s);
+    let (pill_x, pill_y) = (pill_x.round(), pill_y.round());
 
-    fill_rounded(
-        pix,
-        pill_x,
-        pill_y + 3.0 * s,
-        pill_w,
-        pill_h,
-        pill_h / 2.0,
-        col(0, 0, 0, 72),
-    );
-    fill_rounded(
-        pix,
-        pill_x,
-        pill_y,
-        pill_w,
-        pill_h,
-        pill_h / 2.0,
-        col(8, 13, 25, 224),
-    );
-    stroke_rounded(
-        pix,
-        pill_x + 0.7 * s,
-        pill_y + 0.7 * s,
-        pill_w - 1.4 * s,
-        pill_h - 1.4 * s,
-        (pill_h - 1.4 * s) / 2.0,
-        col(59, 130, 246, 185),
-        1.25 * s,
-    );
-    let cx = pill_x + pad_x + dot_r;
-    let cy = pill_y + pill_h / 2.0;
-    fill_circle(pix, cx, cy, dot_r + 4.0 * s, col(56, 189, 248, 52));
-    fill_circle(pix, cx, cy, dot_r, col(56, 189, 248, 255));
-    if let Some(f) = bold {
-        let tx = cx + dot_r + gap;
-        let baseline = text_baseline(f, label_size, cy);
-        draw_text(
-            pix,
-            f,
-            label_size,
-            tx,
-            baseline,
-            [248, 250, 252, 255],
-            &label,
-        );
+    draw_surface(pix, pill_x, pill_y, m.w, m.h, m.h / 2.0, s);
+    let cx = pill_x + m.pad_x + m.dot_r;
+    let cy = pill_y + m.h / 2.0;
+    fill_circle(pix, cx, cy, m.dot_r + 4.0 * s, with_alpha(ACCENT_SOFT, 56));
+    fill_circle(pix, cx, cy, m.dot_r, rgba(ACCENT_SOFT));
+
+    // Both runs share one baseline.
+    let baseline = text_baseline(m.main_size, cy);
+    let tx = cx + m.dot_r + m.gap;
+    if let Some(f) = fonts.strong() {
+        draw_text(pix, f, m.main_size, tx, baseline, TEXT_PRIMARY, main);
+    }
+    if let Some(f) = fonts.body() {
+        let note_x = tx + m.main_w;
+        draw_text(pix, f, m.note_size, note_x, baseline, TEXT_SECONDARY, note);
     }
 }
 
@@ -1858,16 +1935,16 @@ struct ControlMetrics {
 }
 
 fn control_metrics(font: Option<&FontArc>, s: f32) -> ControlMetrics {
-    let font_size = 11.5 * s;
-    let pad_x = 11.0 * s;
-    let gap = 7.0 * s;
-    let button_h = 28.0 * s;
+    let font_size = 13.0 * s;
+    let pad_x = 14.0 * s;
+    let gap = 8.0 * s;
+    let button_h = (32.0 * s).round();
     let mut widths = [0.0f32; 4];
     for i in 0..4 {
         let tw = font
             .map(|f| text_width(f, font_size, BUTTON_LABELS[i]))
-            .unwrap_or(BUTTON_LABELS[i].len() as f32 * 6.4 * s);
-        widths[i] = (tw + pad_x * 2.0).max(62.0 * s).ceil();
+            .unwrap_or(BUTTON_LABELS[i].len() as f32 * 7.0 * s);
+        widths[i] = (tw + pad_x * 2.0).max(72.0 * s).ceil();
     }
     let row_w = widths.iter().sum::<f32>() + gap * 3.0;
     ControlMetrics {
@@ -1894,10 +1971,7 @@ fn panel_geometry(
     show_actions: bool,
     class: ControlStatusClass,
 ) -> PanelGeometry {
-    let pad = 14.0 * s;
-    let bottom_pad = pad - 5.0 * s;
-    let title_h = 15.0 * s;
-    let row_h = 21.5 * s;
+    let pad = PANEL_PAD * s;
     let rows = actions_len.max(1) as f32;
     let metrics = control_metrics(font, s);
     let guidance = if show_controls {
@@ -1906,26 +1980,40 @@ fn panel_geometry(
         None
     };
     let actions_h = if show_actions {
-        title_h + 4.0 * s + rows * row_h
+        (TITLE_H + TITLE_GAP + rows * ROW_H) * s
     } else {
         0.0
     };
     let controls_h = if show_controls {
-        (if guidance.is_some() { 18.0 * s } else { 0.0 }) + metrics.button_h
+        let guidance_h = if guidance.is_some() {
+            (GUIDANCE_H + GUIDANCE_GAP) * s
+        } else {
+            0.0
+        };
+        guidance_h + metrics.button_h
     } else {
         0.0
     };
-    let gap = if show_actions && show_controls { 8.0 * s } else { 0.0 };
+    let gap = if show_actions && show_controls {
+        SECTION_GAP * s
+    } else {
+        0.0
+    };
     let inner_h = actions_h + gap + controls_h;
     let panel_h = if inner_h > 0.0 {
-        pad + inner_h + bottom_pad
+        (pad + inner_h + pad).ceil()
     } else {
         0.0
     };
+    let base_w = if show_actions {
+        ACTIONS_PANEL_W * s
+    } else {
+        CONTROLS_PANEL_W * s
+    };
     let panel_w = if show_controls {
-        (460.0 * s).max(metrics.row_w + pad * 2.0)
+        base_w.max(metrics.row_w + pad * 2.0)
     } else if show_actions {
-        460.0 * s
+        base_w
     } else {
         0.0
     };
@@ -1954,14 +2042,15 @@ fn render_overlay(
     pix.fill(Color::TRANSPARENT);
     let mut buttons: Vec<ControlButtonHit> = Vec::new();
 
-    let bold = fonts.bold.as_ref().or(fonts.regular.as_ref());
-    let regular = fonts.regular.as_ref().or(fonts.bold.as_ref());
-
     if let Some(r) = focus {
         // --- Area of interest: the blue outline and label surround ONLY the captured region ---
         let s = monitor_scale_at(win, r.x + r.w / 2.0, r.y + r.h / 2.0);
         draw_outline(pix, r.x, r.y, r.w, r.h, s);
-        let (pill_w, pill_h, ..) = pill_info(bold, source, s);
+        let PillMetrics {
+            w: pill_w,
+            h: pill_h,
+            ..
+        } = pill_metrics(fonts, source, s);
         let vw = win.width as f32;
         let vh = win.height as f32;
         let pill_x = (r.x + (r.w - pill_w) / 2.0).clamp(6.0, (vw - pill_w - 6.0).max(6.0));
@@ -1976,16 +2065,16 @@ fn render_overlay(
                 (r.y + r.h + 8.0 * s).min(vh - pill_h - 6.0).max(6.0)
             };
         }
-        draw_pill(pix, bold, source, pill_x, pill_y, s);
+        draw_pill(pix, fonts, source, pill_x, pill_y, s);
     } else {
         // --- No area of interest: outline and label on all monitors ---
         for m in &win.monitors {
             let s = m.scale;
             draw_outline(pix, m.x as f32, m.y as f32, m.w as f32, m.h as f32, s);
-            let (pill_w, ..) = pill_info(bold, source, s);
+            let pill_w = pill_metrics(fonts, source, s).w;
             let pill_x = m.x as f32 + (m.w as f32 - pill_w) / 2.0;
             let pill_y = m.y as f32 + 14.0 * s;
-            draw_pill(pix, bold, source, pill_x, pill_y, s);
+            draw_pill(pix, fonts, source, pill_x, pill_y, s);
         }
     }
 
@@ -2000,9 +2089,9 @@ fn render_overlay(
             .or_else(|| win.monitors.first())
         {
             let s = pm.scale;
-            let (_, pill_h, ..) = pill_info(bold, source, s);
+            let pill_h = pill_metrics(fonts, source, s).h;
             let geom = panel_geometry(
-                bold,
+                fonts.strong(),
                 actions.len(),
                 s,
                 show_controls,
@@ -2028,8 +2117,7 @@ fn render_overlay(
             };
             buttons = draw_log_panel(
                 pix,
-                bold,
-                regular,
+                fonts,
                 pm,
                 s,
                 log_y,
@@ -2091,8 +2179,7 @@ fn render_overlay(
 
 fn draw_log_panel(
     pix: &mut Pixmap,
-    bold: Option<&FontArc>,
-    regular: Option<&FontArc>,
+    fonts: &Fonts,
     m: &MonTile,
     s: f32,
     panel_y: f32,
@@ -2103,186 +2190,176 @@ fn draw_log_panel(
     geom: PanelGeometry,
 ) -> Vec<ControlButtonHit> {
     let title = "RECENT ACTIONS";
-    let title_size = 10.5 * s;
-    let row_size = 12.8 * s;
-    let time_size = 11.0 * s;
-    let pad = 14.0 * s;
-    let row_h = 21.5 * s;
-    let title_h = 15.0 * s;
-    let bullet = 3.1 * s;
+    let title_size = 11.0 * s;
+    let row_size = 13.0 * s;
+    let time_size = 12.0 * s;
+    let pad = PANEL_PAD * s;
+    let row_h = ROW_H * s;
+    let bullet = 3.0 * s;
     let gap = 10.0 * s;
 
     let panel_w = geom.panel_w;
     let panel_h = geom.panel_h;
-    let panel_x = m.x as f32 + (m.w as f32 - panel_w) / 2.0;
+    let panel_x = (m.x as f32 + (m.w as f32 - panel_w) / 2.0).round();
+    let panel_y = panel_y.round();
+    let inner_left = panel_x + pad;
+    let inner_w = panel_w - pad * 2.0;
     let mut buttons: Vec<ControlButtonHit> = Vec::new();
 
-    fill_rounded(
-        pix,
-        panel_x,
-        panel_y + 2.5 * s,
-        panel_w,
-        panel_h,
-        12.0 * s,
-        col(0, 0, 0, 68),
-    );
-    fill_rounded(
-        pix,
-        panel_x,
-        panel_y,
-        panel_w,
-        panel_h,
-        12.0 * s,
-        col(8, 13, 25, 208),
-    );
-    stroke_rounded(
-        pix,
-        panel_x + 0.5 * s,
-        panel_y + 0.5 * s,
-        panel_w - 1.0 * s,
-        panel_h - 1.0 * s,
-        12.0 * s,
-        col(59, 130, 246, 98),
-        1.0 * s,
-    );
+    draw_surface(pix, panel_x, panel_y, panel_w, panel_h, PANEL_RADIUS * s, s);
 
     if show_actions {
-        if let Some(f) = bold {
+        if let Some(f) = fonts.strong() {
+            let baseline = text_baseline(title_size, panel_y + pad + TITLE_H * s / 2.0);
             draw_text(
-                pix,
-                f,
-                title_size,
-                panel_x + pad,
-                panel_y + pad + title_size * 0.92,
-                [125, 211, 252, 235],
-                title,
+                pix, f, title_size, inner_left, baseline, TEXT_MUTED, title,
             );
         }
 
-        let mut row_y = panel_y + pad + title_h + 4.0 * s;
+        let mut row_y = panel_y + pad + (TITLE_H + TITLE_GAP) * s;
         if actions.is_empty() {
-            if let Some(f) = regular {
+            if let Some(f) = fonts.body() {
                 draw_text(
                     pix,
                     f,
                     row_size,
-                    panel_x + pad,
-                    text_baseline(f, row_size, row_y + row_h / 2.0),
-                    [148, 163, 184, 225],
+                    inner_left,
+                    text_baseline(row_size, row_y + row_h / 2.0),
+                    TEXT_SECONDARY,
                     "No actions yet",
                 );
             }
-        } else {
-            for a in actions {
-                let cy = row_y + row_h / 2.0;
-                fill_circle(
+        }
+        for (i, a) in actions.iter().enumerate() {
+            // The newest action is what JUMP is doing now, so it stands out from the history.
+            let latest = i + 1 == actions.len();
+            let cy = row_y + row_h / 2.0;
+            if latest {
+                let bleed = 8.0 * s;
+                fill_rounded(
                     pix,
-                    panel_x + pad + bullet,
-                    cy,
-                    bullet,
-                    col(56, 189, 248, 255),
+                    inner_left - bleed,
+                    row_y,
+                    inner_w + bleed * 2.0,
+                    row_h,
+                    7.0 * s,
+                    with_alpha(ACCENT_SOFT, 36),
                 );
-                if let Some(f) = regular {
-                    let time_w = text_width(f, time_size, &a.time);
-                    let text_x = panel_x + pad + bullet * 2.0 + gap;
-                    let max_text_w = (panel_x + panel_w - pad - time_w - 10.0 * s) - text_x;
-                    let fitted = fit_text(f, row_size, &a.text, max_text_w);
-                    draw_text(
-                        pix,
-                        f,
-                        row_size,
-                        text_x,
-                        text_baseline(f, row_size, cy),
-                        [226, 232, 240, 245],
-                        &fitted,
-                    );
-                    draw_text(
-                        pix,
-                        f,
-                        time_size,
-                        panel_x + panel_w - pad - time_w,
-                        text_baseline(f, time_size, cy),
-                        [148, 163, 184, 225],
-                        &a.time,
-                    );
-                }
-                row_y += row_h;
             }
+            let (font, text_color, dot_color) = if latest {
+                (fonts.strong(), TEXT_PRIMARY, ACCENT_SOFT)
+            } else {
+                (fonts.body(), TEXT_SECONDARY, TEXT_DISABLED)
+            };
+            fill_circle(pix, inner_left + bullet, cy, bullet, rgba(dot_color));
+            if let (Some(f), Some(time_font)) = (font, fonts.body()) {
+                let time_w = text_width(time_font, time_size, &a.time);
+                let time_x = inner_left + inner_w - time_w;
+                let text_x = inner_left + bullet * 2.0 + gap;
+                let fitted = fit_text(f, row_size, &a.text, time_x - 12.0 * s - text_x);
+                let baseline = text_baseline(row_size, cy);
+                draw_text(pix, f, row_size, text_x, baseline, text_color, &fitted);
+                draw_text(
+                    pix, time_font, time_size, time_x, baseline, TEXT_MUTED, &a.time,
+                );
+            }
+            row_y += row_h;
         }
     }
 
     if show_controls {
         let metrics = &geom.metrics;
-        let bottom_pad = pad - 5.0 * s;
-        let buttons_y = panel_y + panel_h - bottom_pad - metrics.button_h;
-        let inner_left = panel_x + pad;
-        let inner_w = panel_w - pad * 2.0;
+        let buttons_y = (panel_y + panel_h - pad - metrics.button_h).round();
+        let mut controls_top = buttons_y;
         if let Some(text) = geom.guidance {
-            if let Some(f) = regular {
-                let fitted = fit_text(f, metrics.font_size, text, inner_w);
-                let color = match control_class {
-                    ControlStatusClass::Emergency => [248, 113, 113, 245],
-                    ControlStatusClass::Paused => [250, 204, 21, 245],
-                    _ => [226, 232, 240, 245],
-                };
-                let baseline = buttons_y - 6.0 * s;
-                draw_text(pix, f, metrics.font_size, inner_left, baseline, color, &fitted);
-            }
-        }
-        let states = control_button_states(control_class);
-        let row_x = inner_left + ((inner_w - metrics.row_w) / 2.0).max(0.0);
-        let mut bx = row_x;
-        for i in 0..4 {
-            let w = metrics.widths[i];
-            let enabled = states[i];
-            let is_emergency = i == 2;
-            let (fill, border, text_color) = if !enabled {
-                (
-                    col(30, 41, 59, 110),
-                    col(100, 116, 139, 80),
-                    [148, 163, 184, 120],
-                )
-            } else if is_emergency {
-                (
-                    col(153, 27, 27, 235),
-                    col(248, 113, 113, 230),
-                    [254, 242, 242, 255],
-                )
-            } else {
-                (
-                    col(30, 41, 59, 238),
-                    col(96, 165, 250, 205),
-                    [241, 245, 249, 255],
-                )
+            let color = match control_class {
+                ControlStatusClass::Emergency => DANGER_TEXT,
+                ControlStatusClass::Paused => WARNING_TEXT,
+                _ => TEXT_PRIMARY,
             };
-            fill_rounded(pix, bx, buttons_y, w, metrics.button_h, 8.0 * s, fill);
-            stroke_rounded(
+            let h = GUIDANCE_H * s;
+            let y = buttons_y - GUIDANCE_GAP * s - h;
+            controls_top = y;
+            fill_rounded(
                 pix,
-                bx + 0.5 * s,
-                buttons_y + 0.5 * s,
-                w - 1.0 * s,
-                metrics.button_h - 1.0 * s,
-                8.0 * s,
-                border,
-                1.1 * s,
+                inner_left,
+                y,
+                inner_w,
+                h,
+                7.0 * s,
+                with_alpha(color, 30),
             );
-            if let Some(f) = bold {
-                let tw = text_width(f, metrics.font_size, BUTTON_LABELS[i]);
-                let tx = bx + (w - tw) / 2.0;
-                let baseline =
-                    text_baseline(f, metrics.font_size, buttons_y + metrics.button_h / 2.0);
+            if let Some(f) = fonts.strong() {
+                let text_pad = 12.0 * s;
+                let size = metrics.font_size;
+                let fitted = fit_text(f, size, text, inner_w - text_pad * 2.0);
+                let baseline = text_baseline(size, y + h / 2.0);
                 draw_text(
                     pix,
                     f,
-                    metrics.font_size,
-                    tx,
+                    size,
+                    inner_left + text_pad,
                     baseline,
-                    text_color,
-                    BUTTON_LABELS[i],
+                    color,
+                    &fitted,
                 );
             }
+        }
+        if show_actions {
+            let y = (controls_top - SECTION_GAP * s / 2.0).round();
+            let line = s.max(1.0).round();
+            fill_rounded(pix, inner_left, y, inner_w, line, 0.0, rgba(HAIRLINE));
+        }
+
+        let states = control_button_states(control_class);
+        let row_x = inner_left + ((inner_w - metrics.row_w) / 2.0).max(0.0);
+        let mut bx = row_x.round();
+        for i in 0..4 {
+            let w = metrics.widths[i];
+            let enabled = states[i];
+            let id = BUTTON_IDS[i];
+            // The button the on-screen guidance asks for gets the accent color.
+            let suggested = matches!(
+                (id, control_class),
+                (BTN_CONTINUE_ID, ControlStatusClass::Paused)
+                    | (BTN_REARM_ID, ControlStatusClass::Emergency)
+            );
+            let (fill, border, text_color) = if !enabled {
+                (col(255, 255, 255, 8), None, TEXT_DISABLED)
+            } else if id == BTN_EMERGENCY_ID {
+                (col(196, 36, 36, 255), None, TEXT_PRIMARY)
+            } else if suggested {
+                (col(37, 99, 235, 255), None, TEXT_PRIMARY)
+            } else {
+                (
+                    col(255, 255, 255, 26),
+                    Some(col(255, 255, 255, 46)),
+                    TEXT_PRIMARY,
+                )
+            };
+            let radius = 7.0 * s;
+            fill_rounded(pix, bx, buttons_y, w, metrics.button_h, radius, fill);
+            if let Some(border) = border {
+                let line = s.max(1.0);
+                stroke_rounded(
+                    pix,
+                    bx + line / 2.0,
+                    buttons_y + line / 2.0,
+                    w - line,
+                    metrics.button_h - line,
+                    radius - line / 2.0,
+                    border,
+                    line,
+                );
+            }
+            if let Some(f) = fonts.strong() {
+                let size = metrics.font_size;
+                let tx = bx + (w - text_width(f, size, BUTTON_LABELS[i])) / 2.0;
+                let baseline = text_baseline(size, buttons_y + metrics.button_h / 2.0);
+                draw_text(pix, f, size, tx, baseline, text_color, BUTTON_LABELS[i]);
+            }
             buttons.push(ControlButtonHit {
-                id: BUTTON_IDS[i],
+                id,
                 enabled,
                 x: bx,
                 y: buttons_y,
@@ -2306,6 +2383,16 @@ mod tests {
         assert!(label.contains("OpenCode"));
         assert!(label.contains("reported by client"));
         assert!(label.contains("not verified"));
+    }
+
+    #[test]
+    fn identity_label_split_preserves_full_text() {
+        for source in ["OpenCode", "Odd (name)", ""] {
+            let label = reported_identity_label(source);
+            let (main, note) = split_identity_label(&label);
+            assert_eq!(format!("{main}{note}"), label);
+            assert_eq!(note, format!("({REPORTED_CLIENT_NOTE})"));
+        }
     }
 
     #[test]
@@ -2465,7 +2552,7 @@ mod tests {
                 true,
                 ControlStatusClass::Running,
             );
-            assert_eq!(without.panel_w, 460.0 * scale);
+            assert_eq!(without.panel_w, ACTIONS_PANEL_W * scale);
             assert!(without.guidance.is_none());
             let running = panel_geometry(
                 None,
